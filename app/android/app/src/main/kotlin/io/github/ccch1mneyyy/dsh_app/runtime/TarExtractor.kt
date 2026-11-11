@@ -49,7 +49,7 @@ class TarExtractor(
     private val rootCanonical: String = root.canonicalPath
     private val effectiveCleanTarget: Boolean = cleanTarget && (root.list()?.isEmpty() == true)
     private val deferredDirModes = ArrayList<Pair<File, Int>>()
-    private val copyBuffer = ByteArray(1 shl 16)
+    private val copyBuffer = ByteArray(1 shl 18)
     // Maps parent path -> verified canonical parent path under rootCanonical; cleared on symlink creation.
     private val verifiedDirs = HashMap<String, String>()
     private val createdDirs = HashSet<String>()
