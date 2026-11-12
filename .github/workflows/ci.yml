@@ -159,6 +159,9 @@ jobs:
             python3 -m venv "$venv"
             "$venv/bin/pip" install -q Pillow==13.0.0 numpy==2.4.0
           fi
+          # xz-utils and zstd keep the runtime compression tests running (not skipped).
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends xz-utils zstd
           for dir in tooling tooling/phone_task_benchmark runtime/tests app/tool; do
             "$venv/bin/python" -m unittest discover -s "$dir" -p 'test_*.py'
           done
@@ -511,6 +514,17 @@ jobs:
           key: ${{ steps.runtime-prefixes.outputs.cache-primary-key }}
       - name: Install the locked bridge extraction dependency
         run: npm ci --prefix runtime/bridge/dsh-go-bridge --ignore-scripts --omit=optional --no-audit --no-fund
+      - name: Install compression tools the runtime build and tests need
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends xz-utils zstd
+          xz --version
+          zstd --version
+      - name: Compression parity between XZ and Zstd
+        run: |
+          # Build the same tree as both formats and prove the tar bytes match,
+          # the manifest hashes line up and the base cache isolates by format/params.
+          python3 runtime/tests/verify-compression-parity.py
       - name: Export the runtime test paths
         run: |
           prefix="$RUNNER_TEMP/dsh"
