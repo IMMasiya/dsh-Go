@@ -4,8 +4,6 @@ on:
 jobs:
   regen:
     runs-on: ubuntu-24.04
-    env:
-      PUB_HOSTED_URL: https://pub.flutter-io.cn
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
