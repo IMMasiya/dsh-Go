@@ -11,3 +11,7 @@ object Process {
     fun myPid(): Int = ProcessHandle.current().pid().toInt()
     fun myUid(): Int = Files.getAttribute(Path.of("/proc/self"), "unix:uid") as Int
 }
+
+object SystemClock {
+    fun elapsedRealtime(): Long = System.currentTimeMillis()
+}
