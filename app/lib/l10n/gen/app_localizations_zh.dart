@@ -8821,6 +8821,92 @@ class L10nZh extends L10n {
   }
 
   @override
+  String get engineProviderExportImport => '导出 / 导入';
+
+  @override
+  String get engineProviderExportTitle => '导出配置';
+
+  @override
+  String get engineProviderExportButton => '导出到文件';
+
+  @override
+  String get engineProviderExportDoneTitle => '已导出';
+
+  @override
+  String engineProviderExportDoneWithKeys(String path) {
+    return '已导出到 $path\n（含 API Key，请妥善保管文件）';
+  }
+
+  @override
+  String engineProviderExportDoneNoKeys(String path) {
+    return '已导出到 $path\n（不含 API Key，导入后需重新填写）';
+  }
+
+  @override
+  String get engineProviderExportSubject => 'dsh-Go 模型配置';
+
+  @override
+  String get engineProviderExportFailed => '导出失败';
+
+  @override
+  String get engineProviderIncludeKeys => '包含 API Key';
+
+  @override
+  String get engineProviderIncludeKeysHint => '导出文件将包含明文 API Key，请勿随意分享';
+
+  @override
+  String get engineProviderIncludeKeysOff => '导出文件不含 API Key，导入后需重新填写';
+
+  @override
+  String get engineProviderImportTitle => '导入配置';
+
+  @override
+  String get engineProviderImportButton => '从文件导入';
+
+  @override
+  String get engineProviderImporting => '正在导入…';
+
+  @override
+  String get engineProviderImportInvalidFormat => '文件格式无效，请选择 dsh-Go 导出的 JSON 文件';
+
+  @override
+  String get engineProviderImportEmpty => '文件中没有渠道配置';
+
+  @override
+  String engineProviderImportConfirmTitle(int count) {
+    return '导入 $count 个渠道？';
+  }
+
+  @override
+  String get engineProviderImportConfirmWithKeys => '将导入渠道配置和 API Key';
+
+  @override
+  String get engineProviderImportConfirmNoKeys => '将导入渠道配置（不含 API Key，导入后需重新填写）';
+
+  @override
+  String get engineProviderImportConfirmOk => '确认导入';
+
+  @override
+  String get engineProviderImportWillReplace => '同名渠道将被覆盖，无法恢复';
+
+  @override
+  String get engineProviderImportDoneTitle => '导入完成';
+
+  @override
+  String engineProviderImportDoneBody(int count) {
+    return '已导入 $count 个渠道';
+  }
+
+  @override
+  String get engineProviderImportFailed => '导入失败';
+
+  @override
+  String get engineProviderExportImportNote => '导出文件保存到「下载 / DSH-Go /」，可用「分享」发送到其他设备后导入。';
+
+  @override
+  String get engineProviderExportImportWarning => '包含 API Key 的导出文件等于账号凭据，请勿通过不可信渠道传输。';
+
+  @override
   String get featuresCordisSubtitle => '动态插件 · 引擎重启后清空';
 
   @override
