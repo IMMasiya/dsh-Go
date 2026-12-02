@@ -140,7 +140,9 @@ class _ExportImportPageState extends ConsumerState<ExportImportPage> {
             FilledButton(
               onPressed: () {
                 Navigator.pop(dialog);
-                Share.shareXFiles([XFile(filePath)], subject: l10n.engineProviderExportSubject);
+                SharePlus.instance.share(
+                  ShareParams(files: [XFile(filePath)], subject: l10n.engineProviderExportSubject),
+                );
               },
               child: Text(l10n.commonShare),
             ),
