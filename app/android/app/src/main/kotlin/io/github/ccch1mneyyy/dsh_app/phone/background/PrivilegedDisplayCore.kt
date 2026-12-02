@@ -1505,13 +1505,9 @@ class PrivilegedDisplayCore internal constructor(
     }
 
     private fun closeTreeConnection() {
-        if (!trees.closeOwned(this)) {
-            coordinateObservation = null
-            visualObservation = null
-            stopPreview()
-            preview.invalidate()
-            throw Fault("treeCleanupPending")
-        }
+        // read() already frees the gate itself when the platform cannot confirm the
+        // unregister; this teardown only needs to release whatever identity remains.
+        trees.closeOwned(this)
     }
 
     private fun <T> withTreeConnection(targetDisplay: Display, pkg: String, unavailable: String, read: (UiAutomation) -> T): T =
@@ -1547,9 +1543,22 @@ class PrivilegedDisplayCore internal constructor(
                 throw Fault("treeUnavailable")
         } else runCatching { invoke(automation, "clearCache") }
         @Suppress("UNCHECKED_CAST")
-        val all = invoke(automation, "getWindowsOnAllDisplays") as? SparseArray<List<AccessibilityWindowInfo>>
-            ?: throw Fault("treeUnavailable")
-        val displayWindows = all.get(displayId).orEmpty()
+        var all: SparseArray<List<AccessibilityWindowInfo>>? = null
+        var attempts = 0
+        // The window manager may not have published the virtual-display window to the
+        // accessibility window manager yet when a read lands right after an app opens.
+        // Retry briefly so the first read sees the window instead of an empty list.
+        while (attempts < 8) {
+            all = invoke(automation, "getWindowsOnAllDisplays") as? SparseArray<List<AccessibilityWindowInfo>>
+            attempts++
+            if (all != null && !all.get(displayId).isNullOrEmpty()) break
+            if (attempts < 8) {
+                runCatching { invoke(automation, "clearCache") }
+                sleepChecked(300)
+            }
+        }
+        val resolved = all ?: throw Fault("treeUnavailable")
+        val displayWindows = resolved.get(displayId).orEmpty()
         val windows = displayWindows.filter {
             it.type == AccessibilityWindowInfo.TYPE_APPLICATION
         }
