@@ -9739,6 +9739,96 @@ class L10nEn extends L10n {
   }
 
   @override
+  String get engineProviderExportImport => 'Export / Import';
+
+  @override
+  String get engineProviderExportTitle => 'Export configuration';
+
+  @override
+  String get engineProviderExportButton => 'Export to file';
+
+  @override
+  String get engineProviderExportDoneTitle => 'Exported';
+
+  @override
+  String engineProviderExportDoneWithKeys(String path) {
+    return 'Exported to $path\n(with API keys, keep the file safe)';
+  }
+
+  @override
+  String engineProviderExportDoneNoKeys(String path) {
+    return 'Exported to $path\n(without API keys, re-enter after import)';
+  }
+
+  @override
+  String get engineProviderExportSubject => 'dsh-Go model configuration';
+
+  @override
+  String get engineProviderExportFailed => 'Export failed';
+
+  @override
+  String get engineProviderIncludeKeys => 'Include API keys';
+
+  @override
+  String get engineProviderIncludeKeysHint => 'Exported file will contain plain API keys; do not share casually';
+
+  @override
+  String get engineProviderIncludeKeysOff => 'Exported file has no API keys; re-enter after import';
+
+  @override
+  String get engineProviderImportTitle => 'Import configuration';
+
+  @override
+  String get engineProviderImportButton => 'Import from file';
+
+  @override
+  String get engineProviderImporting => 'Importing…';
+
+  @override
+  String get engineProviderImportInvalidFormat => 'Invalid file format; select a JSON file exported by dsh-Go';
+
+  @override
+  String get engineProviderImportEmpty => 'No providers in file';
+
+  @override
+  String engineProviderImportConfirmTitle(int count) {
+    return 'Import $count providers?';
+  }
+
+  @override
+  String get engineProviderImportConfirmWithKeys => 'Import provider configuration and API keys';
+
+  @override
+  String get engineProviderImportConfirmNoKeys =>
+      'Import provider configuration (without API keys, re-enter after import)';
+
+  @override
+  String get engineProviderImportConfirmOk => 'Import';
+
+  @override
+  String get engineProviderImportWillReplace =>
+      'Providers with the same name will be overwritten; this cannot be undone';
+
+  @override
+  String get engineProviderImportDoneTitle => 'Import complete';
+
+  @override
+  String engineProviderImportDoneBody(int count) {
+    return 'Imported $count providers';
+  }
+
+  @override
+  String get engineProviderImportFailed => 'Import failed';
+
+  @override
+  String get engineProviderExportImportNote =>
+      'Exported files are saved to Downloads / DSH-Go /; use Share to send them to another device and import there.';
+
+  @override
+  String get engineProviderExportImportWarning =>
+      'A file exported with API keys is equivalent to account credentials; do not transmit it over untrusted channels.';
+
+  @override
   String get featuresCordisSubtitle => 'Dynamic plugins · Cleared when the engine restarts';
 
   @override
