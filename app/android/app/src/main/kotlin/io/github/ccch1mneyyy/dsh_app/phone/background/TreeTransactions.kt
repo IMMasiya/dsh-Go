@@ -3,8 +3,12 @@ package io.github.ccch1mneyyy.dsh_app.phone.background
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-/** Owns the actual peer connection from registration through the final live node and close. */
-internal class TreeTransactions<C : Any>(private val close: (C) -> Boolean) {
+/**
+ * Owns the actual peer connection from registration through the final live node and close.
+ * [close] is the required transaction close; [abandon] is the escape hatch when [close] cannot
+ * be confirmed ([read] calls it once) and defaults to doing nothing.
+ */
+internal class TreeTransactions<C : Any>(private val abandon: (C) -> Unit = { }, private val close: (C) -> Boolean) {
     class CleanupPending : Exception()
     private val lock = ReentrantLock()
     private var pending: Pair<Any, C>? = null
@@ -23,8 +27,14 @@ internal class TreeTransactions<C : Any>(private val close: (C) -> Boolean) {
         pending = scope to connection
         try { body(connection) }
         finally {
-            if (close(connection)) pending = null
-            else throw CleanupPending()
+            // The platform may not confirm the unregister (UiAutomation marks itself
+            // DISCONNECTED before the RPC and may then return without invoking our proxy,
+            // and the fallback unregister can fail). That connection's registration token
+            // is unique to it, so a later read cannot be mistaken for this one, and the
+            // platform reclaims whatever it still holds when this process exits. Drop the
+            // identity and free the read gate instead of deadlocking every later read.
+            if (!close(connection)) abandon(connection)
+            pending = null
         }
     }
 }
