@@ -16680,6 +16680,162 @@ abstract class L10n {
   /// **'{count} 项'**
   String engineSettingsGroupCount(int count);
 
+  /// No description provided for @engineProviderExportImport.
+  ///
+  /// In zh, this message translates to:
+  /// **'导出 / 导入'**
+  String get engineProviderExportImport;
+
+  /// No description provided for @engineProviderExportTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'导出配置'**
+  String get engineProviderExportTitle;
+
+  /// No description provided for @engineProviderExportButton.
+  ///
+  /// In zh, this message translates to:
+  /// **'导出到文件'**
+  String get engineProviderExportButton;
+
+  /// No description provided for @engineProviderExportDoneTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'已导出'**
+  String get engineProviderExportDoneTitle;
+
+  /// No description provided for @engineProviderExportDoneWithKeys.
+  ///
+  /// In zh, this message translates to:
+  /// **'已导出到 {path}\n（含 API Key，请妥善保管文件）'**
+  String engineProviderExportDoneWithKeys(String path);
+
+  /// No description provided for @engineProviderExportDoneNoKeys.
+  ///
+  /// In zh, this message translates to:
+  /// **'已导出到 {path}\n（不含 API Key，导入后需重新填写）'**
+  String engineProviderExportDoneNoKeys(String path);
+
+  /// No description provided for @engineProviderExportSubject.
+  ///
+  /// In zh, this message translates to:
+  /// **'dsh-Go 模型配置'**
+  String get engineProviderExportSubject;
+
+  /// No description provided for @engineProviderExportFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'导出失败'**
+  String get engineProviderExportFailed;
+
+  /// No description provided for @engineProviderIncludeKeys.
+  ///
+  /// In zh, this message translates to:
+  /// **'包含 API Key'**
+  String get engineProviderIncludeKeys;
+
+  /// No description provided for @engineProviderIncludeKeysHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'导出文件将包含明文 API Key，请勿随意分享'**
+  String get engineProviderIncludeKeysHint;
+
+  /// No description provided for @engineProviderIncludeKeysOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'导出文件不含 API Key，导入后需重新填写'**
+  String get engineProviderIncludeKeysOff;
+
+  /// No description provided for @engineProviderImportTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'导入配置'**
+  String get engineProviderImportTitle;
+
+  /// No description provided for @engineProviderImportButton.
+  ///
+  /// In zh, this message translates to:
+  /// **'从文件导入'**
+  String get engineProviderImportButton;
+
+  /// No description provided for @engineProviderImporting.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在导入…'**
+  String get engineProviderImporting;
+
+  /// No description provided for @engineProviderImportInvalidFormat.
+  ///
+  /// In zh, this message translates to:
+  /// **'文件格式无效，请选择 dsh-Go 导出的 JSON 文件'**
+  String get engineProviderImportInvalidFormat;
+
+  /// No description provided for @engineProviderImportEmpty.
+  ///
+  /// In zh, this message translates to:
+  /// **'文件中没有渠道配置'**
+  String get engineProviderImportEmpty;
+
+  /// No description provided for @engineProviderImportConfirmTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'导入 {count} 个渠道？'**
+  String engineProviderImportConfirmTitle(int count);
+
+  /// No description provided for @engineProviderImportConfirmWithKeys.
+  ///
+  /// In zh, this message translates to:
+  /// **'将导入渠道配置和 API Key'**
+  String get engineProviderImportConfirmWithKeys;
+
+  /// No description provided for @engineProviderImportConfirmNoKeys.
+  ///
+  /// In zh, this message translates to:
+  /// **'将导入渠道配置（不含 API Key，导入后需重新填写）'**
+  String get engineProviderImportConfirmNoKeys;
+
+  /// No description provided for @engineProviderImportConfirmOk.
+  ///
+  /// In zh, this message translates to:
+  /// **'确认导入'**
+  String get engineProviderImportConfirmOk;
+
+  /// No description provided for @engineProviderImportWillReplace.
+  ///
+  /// In zh, this message translates to:
+  /// **'同名渠道将被覆盖，无法恢复'**
+  String get engineProviderImportWillReplace;
+
+  /// No description provided for @engineProviderImportDoneTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'导入完成'**
+  String get engineProviderImportDoneTitle;
+
+  /// No description provided for @engineProviderImportDoneBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'已导入 {count} 个渠道'**
+  String engineProviderImportDoneBody(int count);
+
+  /// No description provided for @engineProviderImportFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'导入失败'**
+  String get engineProviderImportFailed;
+
+  /// No description provided for @engineProviderExportImportNote.
+  ///
+  /// In zh, this message translates to:
+  /// **'导出文件保存到「下载 / DSH-Go /」，可用「分享」发送到其他设备后导入。'**
+  String get engineProviderExportImportNote;
+
+  /// No description provided for @engineProviderExportImportWarning.
+  ///
+  /// In zh, this message translates to:
+  /// **'包含 API Key 的导出文件等于账号凭据，请勿通过不可信渠道传输。'**
+  String get engineProviderExportImportWarning;
+
   /// No description provided for @featuresCordisSubtitle.
   ///
   /// In zh, this message translates to:
