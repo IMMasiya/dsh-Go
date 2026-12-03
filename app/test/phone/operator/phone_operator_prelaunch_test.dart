@@ -43,7 +43,7 @@ class Fixture {
     supportsRun: true,
     call: (name, args) async {
       calls.add(name);
-      if (name == 'open') {
+      if (name == 'openPackage') {
         opening.complete();
         return await release.future;
       }
@@ -89,6 +89,58 @@ class Fixture {
 }
 
 void main() {
+  test('selected package opens use a private operation and never retry an old host refusal', () async {
+    for (final background in [false, true]) {
+      final calls = <(String, Map<String, Object?>)>[];
+      final adapter = PhoneOperatorLegacy(
+        supportsRun: true,
+        call: (name, arguments) async {
+          calls.add((name, arguments));
+          return const PhoneOperatorToolOutput('手机任务已停止或已结束，后续步骤没有执行。', isError: true);
+        },
+      );
+      final initial = PhoneOperatorScreen(background ? before.replaceFirst('s1', 'b1') : before);
+      final result = await adapter.openForPlan(
+        'org.example.maps',
+        initial,
+        PhoneOperatorCancellation(),
+        background: background,
+      );
+      expect(result.outcome, PhoneOperatorOutcome.unknown);
+      expect(identical(result.screen, initial), isTrue);
+      expect(calls, hasLength(1));
+      expect(calls.single.$1, 'openPackage');
+      expect(calls.single.$2, {'app': 'org.example.maps', if (background) 'background': true});
+    }
+  });
+
+  test('an accepted prelaunch with hidden accessibility content clears the old screen without another read', () async {
+    for (final background in [false, true]) {
+      final calls = <String>[];
+      final id = background ? 'b2' : 's2';
+      final adapter = PhoneOperatorLegacy(
+        supportsRun: true,
+        call: (name, arguments) async {
+          calls.add(name);
+          return PhoneOperatorToolOutput(
+            'opened\n\n屏幕 $id · Maps\n当前应用隐藏了无障碍内容，无法读取或操作。请 handoff。',
+            openedPackage: 'org.dsh.maps',
+          );
+        },
+      );
+      final initial = PhoneOperatorScreen(background ? before.replaceFirst('s1', 'b1') : before);
+      final result = await adapter.openForPlan(
+        'org.dsh.maps',
+        initial,
+        PhoneOperatorCancellation(),
+        background: background,
+      );
+      expect(result.outcome, PhoneOperatorOutcome.sensitive);
+      expect(result.screen.text, isEmpty);
+      expect(calls, ['openPackage']);
+    }
+  });
+
   test('an attested complete background detail frame releases the buffered key without another read', () async {
     // Matches BackgroundCompactCompletenessTest's real detailed renderer rows and coordinates.
     const detail = '屏幕 b2 · 后台屏 · Maps · 竖屏 · 键盘收起 · 共 5 项\n中部\n'
@@ -112,7 +164,7 @@ void main() {
         supportsRun: true,
         call: (name, args) async {
           calls.add(name);
-          if (name == 'open') {
+          if (name == 'openPackage') {
             expect(args, {'app': 'org.dsh.maps', 'background': true});
             return PhoneOperatorToolOutput(opened, openedPackage: 'org.dsh.maps');
           }
@@ -140,7 +192,7 @@ void main() {
           yield '{"do":"key","key":"back"}\n{"handoff":"核对结果"}\n';
         },
       );
-      expect(calls, complete ? ['open', 'run'] : ['open']);
+      expect(calls, complete ? ['openPackage', 'run'] : ['openPackage']);
       expect(requests, 1);
       expect(result.confirmedActions, complete ? ['open', 'key'] : isEmpty);
       if (complete) expect(result.reason, '核对结果');
@@ -200,7 +252,7 @@ void main() {
     final result = await running;
     expect(f.inputs.length, 2);
     expect(f.inputs.last['screens'].last, canvas);
-    expect(f.calls, ['open']);
+    expect(f.calls, ['openPackage']);
     expect(result.confirmedActions, ['open']);
     expect(result.reason, '按新屏重新规划');
   });
@@ -213,7 +265,7 @@ void main() {
     f.server.add('{"do":"key","key":"back"}\n');
     f.release.complete(const PhoneOperatorToolOutput(canvas, openedPackage: 'com.tencent.mm'));
     final result = await running;
-    expect(f.calls, ['open']);
+    expect(f.calls, ['openPackage']);
     expect(f.inputs.length, 2);
     expect(f.inputs.last['screens'].last, canvas);
     expect(result.confirmedActions, ['open']);
@@ -227,7 +279,7 @@ void main() {
     final task = PhoneOperatorCancellation();
     final adapter = PhoneOperatorLegacy(
       call: (tool, _) async {
-        expect(tool, 'open');
+        expect(tool, 'openPackage');
         return const PhoneOperatorToolOutput('屏幕 s3$canvas', openedPackage: 'org.maps');
       },
     );
@@ -373,13 +425,13 @@ void main() {
         '{"do":"open","app":"微信"}\n{"do":"tap","on":{"text":"Next","role":"button"},"expect":{"exists":{"text":"已到达"}}}\n',
       );
       await Future<void>.delayed(Duration.zero);
-      expect(f.calls, ['open']);
+      expect(f.calls, ['openPackage']);
       f.release.complete(const PhoneOperatorToolOutput(after, openedPackage: 'com.tencent.mm'));
       await Future.any<void>([
         f.tapped.future,
         future.then<void>((r) => fail('Operator exited before tap: ${r.reason}')),
       ]);
-      expect(f.calls, ['open', 'run']);
+      expect(f.calls, ['openPackage', 'run']);
       expect(f.server.isClosed, isFalse);
       f.server.add('{"done":true,"evidence":["[1] 文本 已到达"]}\n');
       await f.server.close();
@@ -401,7 +453,7 @@ void main() {
     expect(r.completed, false);
     expect(r.screen.text, after);
     expect(r.steps.single, contains('open com.tencent.mm → done'));
-    expect(f.calls, ['open']);
+    expect(f.calls, ['openPackage']);
   });
 
   test('parent stop retains only the attested successful open and never runs a buffered key', () async {
@@ -434,7 +486,7 @@ void main() {
       expect(result.reason, contains('任务已停止'));
       expect(result.steps.single.contains('open $package → done'), confirmed);
       if (confirmed) expect(result.screen.text, after);
-      expect(f.calls, ['open']);
+      expect(f.calls, ['openPackage']);
     }
   });
 
@@ -456,7 +508,7 @@ void main() {
       expect(r.steps.length, 1);
       expect(r.reason, isNotEmpty);
       expect(r.steps.single, endsWith(' ${r.reason}'), reason: 'handoff must report the recorded OPEN failure');
-      expect(f.calls, ['open']);
+      expect(f.calls, ['openPackage']);
       expect(f.aborts, 1);
     }
   });
@@ -471,7 +523,7 @@ void main() {
     final r = await future;
     expect(r.reason, '按新屏重新规划');
     expect(r.steps.length, 1);
-    expect(f.calls, ['open']);
+    expect(f.calls, ['openPackage']);
     expect(f.inputs.last['opening_app'], isNull);
     expect((f.inputs.last['screens'] as List).last, after);
   });

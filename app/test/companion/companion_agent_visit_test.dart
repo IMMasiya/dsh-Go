@@ -20,6 +20,7 @@ import 'package:dsh_app/companion/companion_notice_channel.dart';
 import 'package:dsh_app/companion/companion_pack.dart';
 import 'package:dsh_app/companion/companion_public_lookup.dart';
 import 'package:dsh_app/companion/companion_screen_observer.dart';
+import 'package:dsh_app/companion/companion_screen_pace.dart';
 import 'package:dsh_app/companion/companion_signal_consent.dart';
 import 'package:dsh_app/companion/companion_signals.dart';
 import 'package:dsh_app/companion/companion_state.dart';
@@ -664,10 +665,15 @@ class _AmbientUi extends _RoomUi implements CompanionAgentAmbientUi {
 // A decoded screen reading waits on an actual MethodChannel future. The
 // Agent/Observer/SQLite path is real; pixels, native leases and UI are ports.
 class _ScreenSamplePort {
+  _ScreenSamplePort({this.seriousPerHour = 0, this.seriousUsed = 0});
+
   static const phone = MethodChannel('dsh/phone');
   static const states = MethodChannel('dsh/companion_screen/state');
   final noted = Completer<void>();
   final releaseNote = Completer<void>();
+  final int seriousPerHour;
+  int seriousUsed;
+  int seriousPermitCalls = 0;
   bool valid = true;
   bool resident = false;
   int samples = 0;
@@ -677,6 +683,7 @@ class _ScreenSamplePort {
     'resident_active': resident,
     'generation': 1,
     'frequency': 'live',
+    'serious_per_hour': seriousPerHour,
     'vision_enabled': false,
   };
 
@@ -690,6 +697,12 @@ class _ScreenSamplePort {
         if (args?['op'] == 'note' && !noted.isCompleted) {
           noted.complete();
           await releaseNote.future;
+        }
+        if (args?['op'] == 'permit' && args?['tier'] == 'serious') {
+          seriousPermitCalls++;
+          final allowed = seriousPerHour == 0 || seriousUsed < seriousPerHour;
+          if (allowed && seriousPerHour != 0) seriousUsed++;
+          return {...state, 'allowed': allowed};
         }
         return {...state, if (args?['op'] == 'permit') 'allowed': true};
       }
@@ -1298,6 +1311,95 @@ void main() {
     expect(visit.userSource['text'], _raw);
   });
 
+  for (final quip in [true, false]) {
+    test(
+      quip
+          ? 'classified screen quips remove NUL before presentation, recording and repeat checks'
+          : 'screen observations remove NUL before presentation, recording and repeat checks',
+      () async {
+        // A NUL inside, as a whole mark label, and splitting a mark that forms once it goes.
+        const raw = '这句[动[动\u0000作:笑]作:笑]前\u0000后[动作:\u0000]';
+        const said = '这句前后';
+        final visit = await _Visit.open([
+          _message(
+            words: quip
+                ? jsonEncode({
+                    'scene': 'reading',
+                    'mood': 'calm',
+                    'salience': 0.4,
+                    'busy': false,
+                    'quip': raw,
+                    'emotion': 'neutral',
+                  })
+                : raw,
+          ),
+          if (!quip) _message(words: raw),
+        ]);
+        const character = CompanionCharacter(name: '伙伴');
+        const sourceKey = 'builtin:companion/whale-girl';
+        visit.attachment.updateCharacter(character, const CompanionMoves(), sourceKey: sourceKey);
+        final ambient = _AmbientUi();
+        final resident = visit.agent.retainAlwaysOn(
+          root: Future.value(visit.root),
+          character: character,
+          moves: const CompanionMoves(),
+          sourceKey: sourceKey,
+          ui: ambient,
+          mapHandoff: CompanionMapHandoff(visit.container.read(companionMapsProvider)),
+        );
+        final context = <String, Object?>{
+          'type': 'screen_observation',
+          'observed_at_ms': _now,
+          'package_name': 'example.reader',
+          'capture_method': 'tree',
+          'text': '一段屏幕文字。',
+        };
+        try {
+          await resident.openMemory();
+          String? repeatedQuip;
+          if (quip) {
+            final classification = await visit.agent.classifyScreen(context: context);
+            expect(classification, isNotNull);
+            final reading = CompanionScreenReading.parse(classification!.reading);
+            expect(reading, isNotNull);
+            repeatedQuip = reading!.quip;
+            expect(
+              await visit.agent.presentScreenQuip(
+                text: reading.quip,
+                emotion: reading.emotion,
+                observedAtMs: _now,
+                source: classification.source,
+              ),
+              isTrue,
+            );
+          } else {
+            expect(
+              await visit.agent.observeScreen(context: context, isCurrentObservation: () async => true),
+              isTrue,
+            );
+          }
+          expect(ambient.presented.map((line) => line.text), [said]);
+          expect(visit.memory.store.messages().map((row) => row['text']), [said]);
+          if (quip) {
+            // Observer checks this predicate before presenting a later quip.
+            expect(visit.agent.screenLineRepeats(repeatedQuip!), isTrue);
+          } else {
+            expect(
+              await visit.agent.observeScreen(context: context, isCurrentObservation: () async => true),
+              isFalse,
+            );
+            expect(ambient.presented, hasLength(1));
+            expect(visit.memory.store.messages(), hasLength(1));
+          }
+          expect(visit.requests, hasLength(quip ? 1 : 2));
+        } finally {
+          resident.close();
+          await visit.close();
+        }
+      },
+    );
+  }
+
   for (final boundary in ['restart', 'submit preparation', 'host route', 'native stale']) {
     test('screen observer retires classified quip on $boundary', () async {
       Map<String, Object?> reading(String text) => {
@@ -1396,6 +1498,89 @@ void main() {
       }
       expect(visit.agent.onScreenCancelled, isNull);
     });
+  }
+
+  for (final staleAfterAside in [false, true]) {
+    test(
+      staleAfterAside
+          ? 'screen observer validates its sample before reusing an aside permit for a quip'
+          : 'screen observer reuses one line permit after a duplicate aside',
+      () async {
+        const oldAside = '这集伏笔我之前提过。';
+        const quip = '这一幕的新转折挺有意思。';
+        final native = _ScreenSamplePort(seriousPerHour: 10, seriousUsed: 9);
+        var responses = 0;
+        final visit = await _Visit.open(
+          [
+            _message(words: jsonEncode({
+              'scene': 'video',
+              'mood': 'calm',
+              'salience': 0.9,
+              'busy': false,
+              'quip': quip,
+              'emotion': 'neutral',
+            })),
+            _message(words: oldAside),
+          ],
+          beforeReply: (_) async {
+            if (++responses == 2 && staleAfterAside) native.valid = false;
+          },
+        );
+        const character = CompanionCharacter(name: '伙伴');
+        const sourceKey = 'builtin:companion/whale-girl';
+        visit.attachment.updateCharacter(character, const CompanionMoves(), sourceKey: sourceKey);
+        visit.memory.store.submitMessage(
+          id: 'screen::00000000-0000-4000-8000-000000000048',
+          sessionId: visit.memory.store.lightSessionId,
+          role: 'assistant',
+          text: oldAside,
+          saidAtUtc: _now - const Duration(hours: 2).inMilliseconds,
+          offsetMinutes: 480,
+          characterId: visit.attachment.characterId,
+        );
+        expect(visit.agent.screenLineRepeats(oldAside), isTrue);
+        expect(visit.agent.screenLineRepeats(quip), isFalse);
+        final ambient = _AmbientUi();
+        final resident = visit.agent.retainAlwaysOn(
+          root: Future.value(visit.root),
+          character: character,
+          moves: const CompanionMoves(),
+          sourceKey: sourceKey,
+          ui: ambient,
+          mapHandoff: CompanionMapHandoff(visit.container.read(companionMapsProvider)),
+        );
+        native.install();
+        final observer = CompanionScreenObserver(agent: visit.agent);
+        try {
+          observer.start();
+          await native.noted.future.timeout(const Duration(seconds: 5));
+          expect(visit.requests, hasLength(1));
+          expect(native.seriousPermitCalls, 0);
+          native.releaseNote.complete();
+          // Both versions finish the same real aside request. Do not wait for
+          // the fallback line, which the baseline wrongly refuses to present.
+          await _until(() => visit.requests.length >= 2 && !visit.agent.running);
+          await Future<void>.delayed(Duration.zero);
+          expect(visit.requests, hasLength(2));
+          expect({
+            'lines': ambient.presented.map((line) => line.text).toList(),
+            'seriousRequests': native.seriousPermitCalls,
+            'seriousUsed': native.seriousUsed,
+          }, {
+            'lines': staleAfterAside ? <String>[] : [quip],
+            'seriousRequests': 1,
+            'seriousUsed': 10,
+          });
+        } finally {
+          if (!native.releaseNote.isCompleted) native.releaseNote.complete();
+          observer.dispose();
+          await Future<void>.delayed(Duration.zero);
+          native.close();
+          resident.close();
+          await visit.close();
+        }
+      },
+    );
   }
 
   test('notice visit keeps an unrelated user task ordinary after an actually shown offer', () async {

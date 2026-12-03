@@ -4,6 +4,8 @@ import io.github.ccch1mneyyy.dsh_app.phone.a11y.*
 import io.github.ccch1mneyyy.dsh_app.phone.benchmark.ModelStep
 import io.github.ccch1mneyyy.dsh_app.phone.benchmark.ScriptedPhoneModel
 import io.github.ccch1mneyyy.dsh_app.phone.runtime.*
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillClippedSources
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillScriptCompiler
 import java.time.ZoneId
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -15,10 +17,11 @@ import org.junit.Test
 /** Actual Core, policy and observation ownership; only device services use fixtures. */
 class PhoneRuntimeCoreTest {
     private val bounds = Box(0, 0, 400, 800)
-    private fun button(text: String, y: Int = 10) = UiNode(ref = y, className = "android.widget.Button",
-        text = text, clickable = true, bounds = Box(0, y, 300, y + 40))
-    private fun input(text: String = "old", secret: Boolean = false, focused: Boolean = true) = UiNode(
-        ref = 90, className = "android.widget.EditText", text = text, hint = if (secret) "密码" else "搜索",
+    private fun button(text: String, y: Int = 10, viewId: String? = null) = UiNode(ref = y, className = "android.widget.Button",
+        text = text, clickable = true, viewId = viewId, bounds = Box(0, y, 300, y + 40))
+    private fun input(text: String = "old", secret: Boolean = false, focused: Boolean = true,
+        hint: String = if (secret) "密码" else "搜索", desc: String? = null) = UiNode(
+        ref = 90, className = "android.widget.EditText", text = text, hint = hint, desc = desc,
         editable = true, focused = focused, password = secret, viewId = "sample.app:id/query", bounds = Box(0, 100, 300, 140))
 
     private inner class Fixture : AutoCloseable {
@@ -53,14 +56,20 @@ class PhoneRuntimeCoreTest {
             var packageName = "sample.app"
             var available = true
             var reads = 0
+            var baselineCalls = 0
+            var afterBaseline: () -> Unit = {}
             var counter = 0
             var reportReadCounters = true
             var secureRead = false
+            var hiddenRead = false
             var exposeRuntimeFrame = true
             val observationCounters = mutableListOf<Pair<Long?, Long?>>()
             var latest: RuntimeFrame? = null
             var collectStop: RuntimeStop? = null
+            var collectDeadlineReached = false
+            var collectScreen = true
             var secureCollect = false
+            var hiddenCollect = false
             var collectPackage: String? = null
             var collectSources: Set<String> = emptySet()
             var collectItems = listOf("row one", "row two")
@@ -95,7 +104,7 @@ class PhoneRuntimeCoreTest {
                 val ocr = localOcr?.numbered((native.elements.maxOfOrNull { it.id } ?: 0) + 1, 1, packageName)
                 val formatted = ocr?.appendTo(native) ?: native
                 val snapshot = ScreenSnapshot(id, formatted.text, "Sample", packageName,
-                    secure = secureRead, readPackages = setOf(packageName) + additionalReadPackages)
+                    secure = secureRead, hidden = hiddenRead, readPackages = setOf(packageName) + additionalReadPackages)
                 return RuntimeFrame(snapshot, formatted, formatted.elements.map { it.observationKey }, true,
                     hasSecretFields = formatted.elements.any { it.password || it.secret }, treeNodeVisits = count)
             }
@@ -103,7 +112,12 @@ class PhoneRuntimeCoreTest {
                 latest = capture("${screen.prefix}${++counter}")
                 return latest!!.snapshot
             }
-            override fun runtimeBaseline() = if (available) capture("${screen.prefix}0") else null
+            override fun runtimeBaseline(): RuntimeFrame? {
+                val frame = if (available) capture("${screen.prefix}0") else null
+                baselineCalls++
+                afterBaseline()
+                return frame
+            }
             override fun observe(detail: Boolean, image: Boolean): ScreenSnapshot {
                 beforeObserve()
                 return if (available) publish() else ScreenSnapshot("${screen.prefix}0", "screen unavailable", null, null)
@@ -151,6 +165,7 @@ class PhoneRuntimeCoreTest {
                 val previous = latest
                 // Model the native action's existing capture independently of the diagnostic consumer.
                 val observed = dispatchCapture?.invoke()
+                waiting.current()?.request?.onExistingDispatchCapture?.invoke(observed)
                 if (reportDispatchObservation) waiting.current()?.request?.onDispatchObservation?.invoke(observed)
                 waiting.current()?.request?.onBeforeDispatch?.let { it(runtimeBaseline()) }
                 actions += action
@@ -180,11 +195,13 @@ class PhoneRuntimeCoreTest {
             override fun collect(screenId: String, listElementId: Int, maxPages: Int, until: String?): CollectResult {
                 collectRequests += Triple(listElementId, maxPages, until)
                 val items = collectItems
+                val deadlineReached = collectDeadlineReached
                 collectStop?.let { waiting.current()?.recordStop(it) }
                 collectPackage?.let { packageName = it }
-                val snapshot = publish().copy(secure = secureCollect)
+                val snapshot = publish().copy(secure = secureCollect, hidden = hiddenCollect)
                 afterCollect()
-                return CollectResult(items, 1, "end", snapshot, readPackages = collectSources)
+                return CollectResult(items, 1, "end", snapshot.takeIf { collectScreen },
+                    readPackages = collectSources, deadlineReached = deadlineReached)
             }
         }
         val core = PhoneCore(object : PhoneEnv {
@@ -232,21 +249,127 @@ class PhoneRuntimeCoreTest {
                 override fun clipboardGet() = error("unused")
             }
         }, tasks, ActionLog(), worker)
-        fun run(vararg steps: Map<String, Any?>): Map<*, *> = core.call(PhoneToolCatalog.RUN,
-            mapOf("steps" to steps.toList())).also { lastOutput = it }.nativePlanResult!!.toJson()
+        fun run(vararg steps: Map<String, Any?>): Map<*, *> = runOn(PhoneScreen.MAIN, *steps)
+        fun runOn(screen: PhoneScreen, vararg steps: Map<String, Any?>): Map<*, *> = core.call(PhoneToolCatalog.RUN,
+            mapOf("screen" to screen.name.lowercase(), "steps" to steps.toList()))
+            .also { lastOutput = it }.nativePlanResult!!.toJson()
         override fun close() = worker.shutdown()
     }
 
     private fun tap(text: String, vararg extra: Pair<String, Any?>) = mapOf("do" to "tap", "on" to mapOf("text" to text)) + extra
     private fun steps(result: Map<*, *>) = (result["steps"] as List<*>).map { it as Map<*, *> }
 
+    @Test fun textOnlyScreenReplayCounts() {
+        val results = mutableListOf<Pair<String, String?>>()
+        for (screen in PhoneScreen.entries) for (screenshotRefused in listOf(false, true)) {
+            for (scenario in listOf("ordinary", "password_neighbor", "secret_locked", "secret_unlocked", "collect")) Fixture().use { f ->
+                val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+                driver.secureRead = screenshotRefused
+                driver.secureCollect = screenshotRefused
+                if (scenario != "ordinary" && scenario != "collect")
+                    driver.nodes = listOf(button("继续"), input(secret = true))
+                if (scenario == "secret_unlocked") f.policies = f.policies.copy(unlocks = PhoneUnlocks(secretFields = true))
+                if (scenario == "collect") driver.nodes = listOf(UiNode(ref = 5,
+                    className = "androidx.recyclerview.widget.RecyclerView", scrollable = true, bounds = bounds,
+                    children = listOf(button("条目"))))
+                val read = f.core.call(PhoneToolCatalog.SCREEN,
+                    mapOf("background" to (screen == PhoneScreen.BACKGROUND), "image" to true))
+                val initialCaptures = driver.reads
+                val action = when (scenario) {
+                    "collect" -> mapOf("do" to "collect", "on" to mapOf("role" to "列表"), "max_pages" to 1)
+                    "secret_locked", "secret_unlocked" -> tap("密码")
+                    else -> tap("继续")
+                }
+                val result = f.runOn(screen, action)
+                val outcome = result["outcome"] as? String
+                val expected = if (scenario == "secret_locked") "sensitive" else "done"
+                results += "$screen/$screenshotRefused/$scenario" to if (outcome == expected) null else outcome ?: "missing"
+                println("G2_TEXT_ONLY " + Json.write(linkedMapOf(
+                    "screen" to screen.name, "screenshot_refused" to screenshotRefused, "case" to scenario,
+                    "outcome" to outcome, "read_refusals" to if (read.isError) 1 else 0,
+                    "run_stops" to if (outcome == "done") 0 else 1, "captures" to driver.reads,
+                    "initial_captures" to initialCaptures, "run_captures" to driver.reads - initialCaptures,
+                    "actions" to f.actions.size, "collections" to driver.collectRequests.size,
+                    "confirmations" to f.prompts.size, "clock_ms" to f.time.get() - 1000,
+                    "scripted_tool_requests" to 2, "model_requests" to null, "device_elapsed_ms" to null)))
+            }
+        }
+        assertEquals(emptyList<Pair<String, String?>>(), results.filter { it.second != null })
+    }
 
-    @Test fun sensitiveSingletonDistinguishesObservationFromAnAcknowledgedKey() {
+    @Test fun screenshotRefusalKeepsTreeReadAndOrdinaryPlanUsable() {
+        for (screen in PhoneScreen.entries) for (screenshotRefused in listOf(false, true)) Fixture().use { f ->
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            driver.secureRead = screenshotRefused
+            val read = f.core.call(PhoneToolCatalog.SCREEN,
+                mapOf("background" to (screen == PhoneScreen.BACKGROUND), "image" to screenshotRefused))
+            assertTrue("$screen screenshotRefused=$screenshotRefused: ${read.text}", read.text.contains("继续"))
+            assertNull(read.image)
+            val result = f.runOn(screen, tap("继续"))
+            assertEquals("$screen reads=${driver.reads} actions=${f.actions.size}", "done", result["outcome"])
+            assertEquals(1, f.actions.size)
+            assertTrue(checkNotNull(result["screen"] as? String).contains("继续"))
+        }
+    }
+
+    @Test fun passwordPageKeepsOrdinaryStepsAndChecksOnlyTheSelectedSecret() {
+        for (screen in PhoneScreen.entries) for (unlocked in listOf(false, true)) Fixture().use { f ->
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            driver.nodes = listOf(button("继续"), input(secret = true))
+            driver.secureRead = true
+            f.policies = f.policies.copy(unlocks = PhoneUnlocks(secretFields = unlocked))
+            f.core.call(PhoneToolCatalog.SCREEN, mapOf("background" to (screen == PhoneScreen.BACKGROUND)))
+            val ordinary = f.runOn(screen, tap("继续"))
+            assertEquals("$screen unlocked=$unlocked reads=${driver.reads} actions=${f.actions.size}",
+                "done", ordinary["outcome"])
+            assertEquals(1, f.actions.size)
+            assertFalse(checkNotNull(ordinary["screen"] as? String).contains("old"))
+            val secret = f.runOn(screen, tap("密码"))
+            assertEquals(if (unlocked) "done" else "sensitive", secret["outcome"])
+            assertEquals(if (unlocked) 2 else 1, f.actions.size)
+            if (!unlocked) assertTrue(checkNotNull(f.lastOutput).text.contains("交给用户") ||
+                checkNotNull(f.lastOutput).text.contains("handoff"))
+        }
+    }
+
+    @Test fun screenshotRefusalDoesNotDiscardReadableCollectedRows() {
+        for (screen in PhoneScreen.entries) Fixture().use { f ->
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            driver.nodes = listOf(UiNode(ref = 5, className = "androidx.recyclerview.widget.RecyclerView",
+                scrollable = true, bounds = bounds, children = listOf(button("条目"))))
+            driver.secureRead = true
+            driver.secureCollect = true
+            f.core.call(PhoneToolCatalog.SCREEN, mapOf("background" to (screen == PhoneScreen.BACKGROUND)))
+            val result = f.runOn(screen, mapOf("do" to "collect", "on" to mapOf("role" to "列表"), "max_pages" to 1))
+            assertEquals("$screen reads=${driver.reads} collections=${driver.collectRequests.size}",
+                "done", result["outcome"])
+            assertEquals(1, driver.collectRequests.size)
+            assertTrue(checkNotNull(steps(result).single()["output"] as? String).contains("row one"))
+            assertTrue(f.actions.isEmpty())
+        }
+    }
+
+    @Test fun hiddenContentStillStopsThePlanWithOrWithoutAScreenshotRefusal() {
+        for (screen in PhoneScreen.entries) for (screenshotRefused in listOf(false, true)) Fixture().use { f ->
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            driver.hiddenRead = true
+            driver.secureRead = screenshotRefused
+            f.core.call(PhoneToolCatalog.SCREEN, mapOf("background" to (screen == PhoneScreen.BACKGROUND)))
+            val result = f.runOn(screen, tap("继续"))
+            assertEquals("sensitive", result["outcome"])
+            assertTrue(f.actions.isEmpty())
+            assertFalse(checkNotNull(f.lastOutput).text.contains("继续"))
+        }
+    }
+
+
+    @Test fun hiddenSingletonDistinguishesObservationFromAnAcknowledgedKey() {
         for (dispatchFirst in listOf(false, true)) Fixture().use { f ->
             val ordinary = listOf(button("Continue"))
             val sensitive = listOf(input(secret = true))
             f.main.nodes = if (dispatchFirst) ordinary else sensitive
-            f.afterAction = { f.main.nodes = sensitive }
+            f.main.hiddenRead = !dispatchFirst
+            f.afterAction = { f.main.nodes = sensitive; f.main.hiddenRead = true }
 
             val result = f.run(mapOf("do" to "key", "key" to "back", "expect" to mapOf("changed" to true)))
             val output = checkNotNull(f.lastOutput)
@@ -271,18 +394,19 @@ class PhoneRuntimeCoreTest {
         }
     }
 
-    @Test fun sensitiveSingletonOpenRecordsLaunchAcceptanceEvenAfterRedirection() {
+    @Test fun hiddenSingletonOpenRecordsLaunchAcceptanceEvenAfterRedirection() {
         val target = "target.app"
         val redirect = "different.foreground"
         for (after in listOf(null, target, redirect)) Fixture().use { f ->
             f.installedApps = listOf(AppEntry("Target", PhoneAppIdentity(target, 10124)))
             val sensitive = listOf(input(secret = true))
             if (after == null) {
-                f.beforeObserve = { f.main.nodes = sensitive }
+                f.beforeObserve = { f.main.nodes = sensitive; f.main.hiddenRead = true }
             } else {
                 f.afterLaunch = {
                     f.main.packageName = after
                     f.main.nodes = sensitive
+                    f.main.hiddenRead = true
                 }
             }
 
@@ -341,6 +465,51 @@ class PhoneRuntimeCoreTest {
                 assertFalse(wire.contains("expectMetAtDispatch"))
                 assertFalse(wire.contains("expect_met_at_dispatch"))
             }
+        }
+    }
+
+    @Test fun goneDispatchFactDistinguishesApprovalExpiryWithoutChangingThePublicReceipt() {
+        var publicText: String? = null
+        var publicResult: Map<String, Any?>? = null
+        for ((expired, report) in listOf(false to true, true to true, true to false)) Fixture().use { f ->
+            assertEquals("done", f.run(mapOf("do" to "open", "app" to "sample.app"))["outcome"])
+            f.main.nodes = listOf(button("发送"), button("Draft", 100))
+            f.main.localOcr = LocalOcrVisual.format(LocalOcrResult.Recognized(listOf(
+                LocalOcrResult.Line("Draft", 20, 40, 100, 60))),
+                400, 800, VisualBounds(0, 0, 400, 800), ImageGeometry(0, 0, .5f, .5f, 200, 400))
+            assertFalse(f.core.call(PhoneToolCatalog.SCREEN, mapOf("image" to false)).isError)
+            val ordinaryAnswer = f.answer
+            f.answer = { request ->
+                if (expired) {
+                    f.main.nodes = listOf(button("发送"))
+                    f.main.localOcr = null
+                }
+                ordinaryAnswer(request)
+            }
+            f.main.reportDispatchObservation = report
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            f.afterAction = { f.main.nodes = listOf(button("Completed")); f.main.localOcr = null }
+            val readsBefore = f.main.reads
+            val actionsBefore = f.actions.size
+            val confirmationsBefore = f.prompts.size
+            val output = f.core.call(PhoneToolCatalog.RUN, mapOf("screen" to "main", "steps" to listOf(
+                tap("发送", "expect" to mapOf("gone" to mapOf("text" to "Draft", "index" to 0))))))
+            val result = checkNotNull(output.nativePlanResult)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertEquals(if (report) expired else null, result.steps.single().expectMetAtDispatch)
+            val bridge = PhoneOperatorBridge.output(output, PhoneToolCatalog.RUN)
+            assertEquals(if (report) expired else null, bridge["expectMetAtDispatch"])
+            assertEquals(report, bridge.containsKey("expectMetAtDispatch"))
+            assertEquals(1, f.actions.size - actionsBefore)
+            assertEquals(1, f.prompts.size - confirmationsBefore)
+            assertEquals(3, f.main.reads - readsBefore)
+            publicText?.let { assertEquals(it, output.text) }
+            publicResult?.let { assertEquals(it, result.toJson()) }
+            publicText = output.text
+            publicResult = result.toJson()
+            val wire = Json.write(McpServer.toolResult(output))
+            assertFalse(wire.contains("expectMetAtDispatch"))
+            assertFalse(wire.contains("expect_met_at_dispatch"))
         }
     }
 
@@ -826,6 +995,41 @@ class PhoneRuntimeCoreTest {
         }
     }
 
+    @Test fun anInterruptedResolvingReadDoesNotCompleteAnAbsentOptionalStep() {
+        val outcomes = mutableListOf<PlanOutcome>()
+        val skipped = mutableListOf<Boolean>()
+        for (screen in PhoneScreen.entries) for (interruption in listOf("none", "pause", "lock")) Fixture().use { f ->
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            var observed = false
+            f.afterRuntimeFrame = {
+                observed = true
+                assertEquals(1, driver.reads)
+                when (interruption) {
+                    "pause" -> f.tasks.setPaused(true)
+                    "lock" -> f.locked = true
+                }
+            }
+            val output = f.core.call(PhoneToolCatalog.RUN, mapOf("screen" to screen.name.lowercase(),
+                "steps" to listOf(tap("absent", "optional" to true))))
+            val result = checkNotNull(output.nativePlanResult)
+            assertTrue(observed)
+            assertNotNull(f.tasks.activeOwner())
+            assertEquals(interruption == "pause", f.tasks.isPaused)
+            assertEquals(interruption == "lock", f.locked)
+            assertEquals(1, driver.reads)
+            assertEquals(0, (if (screen == PhoneScreen.MAIN) f.background else f.main).reads)
+            assertTrue(f.actions.isEmpty())
+            assertTrue(f.prompts.isEmpty())
+            assertEquals(2L, f.time.get() - 1000)
+            assertEquals(0L, result.steps.single().waitMs)
+            outcomes += result.outcome
+            skipped += result.steps.single().skipped
+        }
+        assertEquals(listOf(PlanOutcome.DONE, PlanOutcome.STOPPED, PlanOutcome.STOPPED,
+            PlanOutcome.DONE, PlanOutcome.STOPPED, PlanOutcome.STOPPED), outcomes)
+        assertEquals(listOf(true, false, false, true, false, false), skipped)
+    }
+
     @Test fun aLateBatchAnswerCannotDispatchIntoTheReplacementTask() {
         Fixture().use { f ->
             f.answer = { f.tasks.endTask(); f.tasks.begin(); Decision.ALLOW_APP_FOR_TASK }
@@ -1026,10 +1230,10 @@ class PhoneRuntimeCoreTest {
         }
     }
 
-    @Test fun sensitiveReadKeepsCountersFromTheSameObservation() {
+    @Test fun passwordReadKeepsCountersFromTheSameObservation() {
         Fixture().use { f ->
             f.main.nodes = listOf(input(secret = true)) + List(28) { UiNode(text = "row $it", bounds = bounds) }
-            assertReadCounters(f, PlanOutcome.SENSITIVE, 0L, 30L)
+            assertReadCounters(f, PlanOutcome.DONE, 0L, 30L)
             assertTrue(f.main.latest!!.hasSecretFields)
         }
     }
@@ -1042,9 +1246,9 @@ class PhoneRuntimeCoreTest {
         }
     }
 
-    @Test fun protectedScreenReadKeepsCountersWhileWithholdingContent() {
+    @Test fun hiddenScreenReadKeepsCountersWhileWithholdingContent() {
         Fixture().use { f ->
-            f.main.secureRead = true
+            f.main.hiddenRead = true
             assertReadCounters(f, PlanOutcome.SENSITIVE, 0L, 2L)
             assertFalse(f.lastOutput!!.text.contains("继续"))
         }
@@ -1062,7 +1266,7 @@ class PhoneRuntimeCoreTest {
         for (secret in listOf(false, true)) Fixture().use { f ->
             f.main.reportReadCounters = false
             f.main.nodes = listOf(input(secret = secret))
-            assertReadCounters(f, if (secret) PlanOutcome.SENSITIVE else PlanOutcome.DONE, null, null)
+            assertReadCounters(f, PlanOutcome.DONE, null, null)
             assertEquals(2L, f.main.latest!!.treeNodeVisits)
         }
     }
@@ -1190,6 +1394,228 @@ class PhoneRuntimeCoreTest {
         }
     }
 
+    @Test fun inputNameDigestsKeepTheExistingCapturesOwnSourcePermission() {
+        val name = "Query: " + "x".repeat(400)
+        for (revoke in listOf(false, true)) Fixture().use { f ->
+            f.main.nodes = listOf(input(focused = false, hint = name))
+            f.main.reportDispatchObservation = false // MAIN submit has only its existing target capture.
+            f.main.dispatchCapture = {
+                f.main.additionalReadPackages = setOf("capture.app")
+                try { f.main.runtimeBaseline() } finally { f.main.additionalReadPackages = emptySet() }
+            }
+            f.afterAction = {
+                f.main.packageName = "next.app"
+                f.main.nodes = listOf(button("Done"))
+                if (revoke) f.policies = f.policies.copy(denyPackages = listOf("capture.app"))
+            }
+            f.run(mapOf("do" to "type", "on" to mapOf("view_id" to "sample.app:id/query"),
+                "text" to "private input", "submit" to true, "expect" to mapOf("app" to "next.app")))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            val step = result.steps.single()
+            assertEquals(ScreenFormat.clip(name, ScreenFormat.LABEL_CAP), step.inputLabel)
+            assertEquals(revoke, step.inputLabelSources.isEmpty())
+            assertTrue(step.clippedSources.isEmpty())
+            assertFalse(Json.write(result.toJson()).contains("inputLabelSources"))
+            assertEquals(1, f.actions.size)
+            assertEquals(3, f.main.reads)
+        }
+    }
+
+    @Test fun theLastNullInputNameCaptureCannotReuseAnEarlierFrameOrBaseline() {
+        for (clear in listOf(false, true)) Fixture().use { f ->
+            f.main.nodes = listOf(input(focused = false, hint = "Query: " + "x".repeat(400)))
+            f.main.reportDispatchObservation = false
+            f.main.dispatchCapture = {
+                val captured = f.main.runtimeBaseline()
+                f.main.waiting.current()?.request?.onExistingDispatchCapture?.invoke(captured)
+                captured.takeUnless { clear }
+            }
+            f.afterAction = { f.main.nodes = listOf(button("Done")) }
+            f.run(mapOf("do" to "type", "on" to mapOf("view_id" to "sample.app:id/query"),
+                "text" to "private input", "submit" to true, "expect" to mapOf("changed" to true)))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertEquals(clear, result.steps.single().inputLabelSources.isEmpty())
+            assertEquals(1, f.actions.size)
+        }
+    }
+
+    @Test fun ownerRetirementClearsInputNameDigestsFromCompletedSteps() {
+        for (stop in listOf(false, true)) Fixture().use { f ->
+            f.main.nodes = listOf(input(focused = false, hint = "Query: " + "x".repeat(400)))
+            f.main.reportDispatchObservation = false
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            f.afterAction = {
+                f.main.nodes = listOf(button(if (f.actions.size == 1) "Next" else "Done"))
+                if (stop && f.actions.size == 2) f.tasks.stop("owner retired")
+            }
+            f.run(mapOf("do" to "type", "on" to mapOf("view_id" to "sample.app:id/query"),
+                "text" to "private input", "submit" to true), tap("Next"))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(if (stop) PlanOutcome.STOPPED else PlanOutcome.DONE, result.outcome)
+            assertTrue(result.steps.first().completed)
+            if (stop) assertTrue(result.steps.all { it.inputLabelSources.isEmpty() })
+            else assertEquals(1, result.steps.first().inputLabelSources.size)
+            assertEquals(2, f.actions.size)
+        }
+    }
+
+    @Test fun inputNamesDoNotDoubleChargeAnExistingDispatchWitness() {
+        Fixture().use { f ->
+            val name = "Public " + "z".repeat(5000)
+            val target = mapOf("view_id" to "sample.app:id/query", "text" to ScreenFormat.clip(name, ScreenFormat.LABEL_CAP))
+            f.main.nodes = listOf(input(desc = name))
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            f.afterAction = { f.main.nodes = listOf(button("Done")) }
+            val action = mapOf("do" to "type", "on" to target, "text" to "private input",
+                "expect" to mapOf("app" to "sample.app"))
+            f.run(action)
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            val step = result.steps.single()
+            assertEquals(2, step.clippedSources.size)
+            assertTrue(step.inputLabelSources.isEmpty())
+            val work = step.clippedSources.sumOf { it.work }
+            assertTrue(work < PhoneSkillClippedSources.MAX_WORK)
+            assertTrue(work + step.clippedSources.first().work > PhoneSkillClippedSources.MAX_WORK)
+            val prepared = PhoneSkillScriptCompiler.prepareRun(PhonePlanParser.parse(mapOf("steps" to listOf(action))), result)
+            assertNull(prepared.record.rejection)
+            assertEquals(ScreenFormat.clip(name, ScreenFormat.LABEL_CAP), prepared.record.script!!.parameters.single().label)
+            println("inputNameDedup globalWork=$work labelFacts=${step.inputLabelSources.size}")
+        }
+    }
+
+    @Test fun learnedPostconditionsAreClearedWhenTheirOriginalCaptureSourceIsRevoked() {
+        for (revoke in listOf(false, true)) Fixture().use { f ->
+            // The fixture's native target capture exists independently of its consumers.
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            f.afterAction = {
+                f.main.packageName = "next.app"
+                f.main.nodes = listOf(button("Observed result"))
+                if (revoke) f.policies = f.policies.copy(denyPackages = listOf("sample.app"))
+            }
+            f.run(tap("继续"))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertEquals("next.app", result.steps.single().packageAfter)
+            val observed = result.steps.single().observedPostconditions
+            if (revoke) assertTrue(observed.isEmpty()) else {
+                assertTrue(observed.any { it is PlanCondition.Exists &&
+                    (it.selector as? PlanSelector.Literal)?.text == "Observed result" })
+                assertTrue(PlanCondition.Changed in observed)
+            }
+            assertEquals(1, f.actions.size)
+            assertEquals(3, f.main.reads)
+            assertFalse(Json.write(result.toJson()).contains("observedPostconditions"))
+        }
+    }
+
+    @Test fun retiringAnOwnerClearsAlreadyCompletedStepsObservedPostconditions() {
+        for (stop in listOf(false, true)) Fixture().use { f ->
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            f.afterAction = {
+                f.main.nodes = listOf(button(if (f.actions.size == 1) "Next" else "Observed result"))
+                if (stop && f.actions.size == 2) f.tasks.stop("owner retired")
+            }
+            f.run(tap("继续"), tap("Next"))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(if (stop) PlanOutcome.STOPPED else PlanOutcome.DONE, result.outcome)
+            assertTrue(result.steps.first().completed)
+            if (stop) assertTrue(result.steps.all { it.observedPostconditions.isEmpty() })
+            else assertTrue(result.steps.all { it.observedPostconditions.isNotEmpty() })
+            assertEquals(2, f.actions.size)
+        }
+    }
+
+    @Test fun afterSourceDigestsAreClearedWithTheirOriginalCapturePermission() {
+        for (revoke in listOf(false, true)) Fixture().use { f ->
+            val displayed = "Saved: " + "x".repeat(400)
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            f.afterAction = {
+                f.main.packageName = "next.app"
+                f.main.nodes = listOf(button(displayed))
+                if (revoke) f.policies = f.policies.copy(denyPackages = listOf("sample.app"))
+            }
+            f.run(tap("继续"))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            val step = result.steps.single()
+            assertEquals(revoke, step.observedPostconditions.isEmpty())
+            assertEquals(revoke, step.postconditionClippedSources.isEmpty())
+            assertTrue(step.clippedSources.isEmpty())
+            assertFalse(Json.write(result.toJson()).contains("postconditionClippedSources"))
+            assertEquals(1, f.actions.size)
+            assertEquals(3, f.main.reads)
+        }
+    }
+
+    @Test fun ownerRetirementClearsAfterSourceDigestsFromCompletedSteps() {
+        for (stop in listOf(false, true)) Fixture().use { f ->
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            f.afterAction = {
+                f.main.nodes = listOf(button(if (f.actions.size == 1) "Next" else "Done"),
+                    button("Saved: " + "x".repeat(400), 80))
+                if (stop && f.actions.size == 2) f.tasks.stop("owner retired")
+            }
+            f.run(tap("继续"), tap("Next"))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(if (stop) PlanOutcome.STOPPED else PlanOutcome.DONE, result.outcome)
+            assertTrue(result.steps.first().completed)
+            if (stop) assertTrue(result.steps.all { it.postconditionClippedSources.isEmpty() })
+            else assertTrue(result.steps.first().postconditionClippedSources.isNotEmpty())
+            assertEquals(2, f.actions.size)
+        }
+    }
+
+    @Test fun aDismissalCannotReplaceTheOriginalActionsLearningBaseline() {
+        Fixture().use { f ->
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            val visibleResult = button("Observed result", 80)
+            f.afterAction = {
+                f.main.nodes = if (f.actions.size == 1)
+                    listOf(button("Skip", viewId = "sample.app:id/skip"), visibleResult)
+                else listOf(visibleResult)
+            }
+            val step = tap("继续")
+            f.run(step)
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertEquals(2, f.actions.size)
+            assertEquals("Skip", result.steps.single().localActions.single().label)
+            assertEquals(true, result.steps.single().localActions.single().closed)
+            // Absent before the original tap, already visible before the auxiliary Skip.
+            val expected = PlanCondition.Exists(PlanSelector.Literal(text = "Observed result", role = "button"))
+            assertEquals(expected, result.steps.single().observedPostconditions.first())
+            val prepared = PhoneSkillScriptCompiler.prepareRun(
+                PhonePlanParser.parse(mapOf("steps" to listOf(step))), result)
+            assertNull(prepared.record.rejection)
+            assertEquals(expected, checkNotNull(prepared.record.script).bind(emptyMap()).steps.single().expect)
+        }
+    }
+
+    @Test fun unsuccessfulAndSkippedStepsNeverPublishObservedPostconditions() {
+        Fixture().use { f ->
+            f.main.dispatchCapture = { f.main.runtimeBaseline() }
+            f.main.actionOk = false
+            f.afterAction = { f.main.nodes = listOf(button("Observed result")) }
+            f.run(tap("继续"))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertTrue(f.lastOutput!!.isError)
+            assertNotEquals(PlanOutcome.DONE, result.outcome)
+            assertTrue(result.steps.single().completed) // An unsuccessful receipt was fully returned.
+            assertTrue(result.steps.single().observedPostconditions.isEmpty())
+            assertEquals(1, f.actions.size)
+        }
+        Fixture().use { f ->
+            f.run(tap("Missing", "optional" to true), mapOf("do" to "read"))
+            val result = checkNotNull(f.lastOutput!!.nativePlanResult)
+            assertTrue(result.steps.first().skipped)
+            assertTrue(result.steps.first().observedPostconditions.isEmpty())
+            assertTrue(f.actions.isEmpty())
+        }
+    }
+
     private fun lateFinalInputRevocation(legacy: Boolean) {
         Fixture().use { f ->
             f.main.nodes = listOf(input())
@@ -1263,14 +1689,15 @@ class PhoneRuntimeCoreTest {
         }
     }
 
-    @Test fun mainOpenStopsBeforeLaunchWhenItsFreshBaselineHasSecretFields() {
+    @Test fun mainOpenContinuesWhenItsFreshBaselineHasAnUnrelatedPassword() {
         Fixture().use { f ->
             f.unknownLaunch = true
             f.answer = { f.main.nodes = listOf(button("继续"), input(secret = true)); Decision.ALLOW_ONCE }
+            f.afterLaunch = { f.main.nodes = listOf(button("已打开"), input(secret = true)) }
             val result = f.run(mapOf("do" to "open", "app" to "sample.app", "expect" to mapOf("changed" to true)))
             assertEquals(1, f.prompts.size)
-            assertEquals(0, f.launchCount)
-            assertEquals("sensitive", result["outcome"])
+            assertEquals(1, f.launchCount)
+            assertEquals("done", result["outcome"])
             assertTrue((result["screen"] as String).contains("不可代填"))
         }
     }
@@ -1284,6 +1711,89 @@ class PhoneRuntimeCoreTest {
             assertEquals(1, f.launchCount)
             assertEquals(1, f.prompts.size)
             assertEquals(3, f.main.reads)
+        }
+    }
+
+    @Test fun lockingDuringMainOpenBaselinePreventsTheSystemStart() {
+        Fixture().use { f ->
+            f.unknownLaunch = true
+            val policies = f.policies
+            var approvedOwner: PhoneTasks.Owner? = null
+            f.answer = {
+                approvedOwner = checkNotNull(f.tasks.activeOwner())
+                assertFalse(f.locked)
+                Decision.ALLOW_ONCE
+            }
+            f.main.afterBaseline = {
+                assertEquals(1, f.prompts.size)
+                assertEquals(2, f.main.reads)
+                assertEquals(0, f.launchCount)
+                assertTrue(f.tasks.isCurrent(checkNotNull(approvedOwner)))
+                assertFalse(f.tasks.isPaused)
+                assertFalse(f.tasks.isStopped())
+                assertFalse(Thread.currentThread().isInterrupted)
+                assertFalse(f.locked)
+                assertSame(policies, f.policies)
+                f.locked = true
+                f.main.available = false
+            }
+
+            f.run(mapOf("do" to "open", "app" to "sample.app", "expect" to mapOf("changed" to true)),
+                mapOf("do" to "key", "key" to "back"))
+            val output = checkNotNull(f.lastOutput)
+            val result = checkNotNull(output.nativePlanResult)
+            assertEquals(PlanOutcome.STOPPED, result.outcome)
+            assertTrue(output.isError)
+            assertEquals(1, result.stoppedAt)
+            assertEquals(1, f.main.baselineCalls)
+            assertEquals(2, f.main.reads)
+            assertEquals(0, f.background.reads)
+            assertEquals(1004L, f.time.get())
+            assertEquals(1, f.prompts.size)
+            assertTrue(f.tasks.isCurrent(checkNotNull(approvedOwner)))
+            assertFalse(f.tasks.isPaused)
+            assertFalse(f.tasks.isStopped())
+            assertSame(policies, f.policies)
+            assertTrue(f.actions.isEmpty())
+            assertEquals("STOPPED after the private baseline must also prevent the system start", 0, f.launchCount)
+            val step = result.steps.single()
+            assertEquals("open", step.action)
+            assertEquals(0L, step.waitMs)
+            assertNull(step.satisfiedExpect)
+            assertTrue(step.observedPostconditions.isEmpty())
+        }
+    }
+
+    @Test fun anUnlockedOpenStillUsesItsBaselineOnTheSelectedScreen() {
+        for (screen in PhoneScreen.entries) Fixture().use { f ->
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            f.unknownLaunch = screen == PhoneScreen.MAIN
+            if (screen == PhoneScreen.BACKGROUND) f.main.packageName = "other.app"
+            driver.afterBaseline = {
+                assertFalse(f.locked)
+                assertEquals(1, f.prompts.size)
+                assertEquals(2, driver.reads)
+                assertEquals(0, f.launchCount)
+                driver.nodes = listOf(button("opened screen"))
+            }
+
+            val output = f.core.call(PhoneToolCatalog.RUN, mapOf("screen" to screen.name.lowercase(),
+                "steps" to listOf(mapOf("do" to "open", "app" to "sample.app",
+                    "expect" to mapOf("changed" to true)))))
+            val result = checkNotNull(output.nativePlanResult)
+            assertEquals(PlanOutcome.DONE, result.outcome)
+            assertFalse(output.isError)
+            assertEquals(1, f.launchCount)
+            assertEquals(1, driver.baselineCalls)
+            assertEquals(3, driver.reads)
+            assertEquals(0, if (screen == PhoneScreen.MAIN) f.background.reads else f.main.reads)
+            assertEquals(1, f.prompts.size)
+            assertEquals(1013L, f.time.get())
+            assertTrue(f.actions.isEmpty())
+            val step = result.steps.single()
+            assertEquals(7L, step.waitMs)
+            assertNotNull(step.satisfiedExpect)
+            assertEquals("sample.app", step.packageAfter)
         }
     }
 
@@ -1442,16 +1952,16 @@ class PhoneRuntimeCoreTest {
         }
     }
 
-    @Test fun knownPasswordPageStopsThePlanBeforeAnOrdinaryButtonButLegacyKeepsItsGate() {
+    @Test fun passwordPageLetsThePlanUseTheSameOrdinaryButtonAsLegacy() {
         Fixture().use { f ->
             f.main.nodes = listOf(button("继续"), input(secret = true))
             val result = f.run(tap("继续"))
-            assertEquals("sensitive", result["outcome"])
-            assertTrue(f.actions.isEmpty())
+            assertEquals("done", result["outcome"])
+            assertEquals(1, f.actions.size)
             val snapshot = checkNotNull(f.main.latest)
             val id = snapshot.formatted.elements.single { it.label == "继续" }.id
             assertFalse(f.core.call(PhoneToolCatalog.TAP, mapOf("screen" to snapshot.snapshot.id, "id" to id)).isError)
-            assertEquals(1, f.actions.size)
+            assertEquals(2, f.actions.size)
         }
     }
 
@@ -1685,17 +2195,178 @@ class PhoneRuntimeCoreTest {
     }
 
     @Test fun runtimeCollectKeepsItsSensitiveFinalScreenAndDropsCollectedBody() {
-        for (secure in listOf(false, true)) Fixture().use { f ->
+        for (hidden in listOf(false, true)) Fixture().use { f ->
             f.main.nodes = listOf(UiNode(ref = 5, className = "androidx.recyclerview.widget.RecyclerView",
                 scrollable = true, bounds = bounds, children = listOf(button("条目"))))
-            f.main.secureCollect = secure
-            if (!secure) f.main.collectStop = RuntimeStop(PlanOutcome.SENSITIVE, "known secret field")
+            f.main.hiddenCollect = hidden
+            if (!hidden) f.main.collectStop = RuntimeStop(PlanOutcome.SENSITIVE, "content hidden during collection")
             val result = f.run(mapOf("do" to "collect", "on" to mapOf("role" to "列表"), "max_pages" to 1))
             assertEquals("sensitive", result["outcome"])
             assertNotNull(result["screen"])
             assertNull(steps(result).single()["output"])
             assertFalse(mcpText(checkNotNull(f.lastOutput)).contains("row one"))
-            if (secure) assertFalse((result["screen"] as String).contains("条目"))
+            if (hidden) assertFalse((result["screen"] as String).contains("条目"))
+        }
+    }
+
+    @Test fun timeoutCollectionKeepsAuthorizedRowsAndStopsBeforeTheNextAction() {
+        for (screen in PhoneScreen.entries) for (withScreen in listOf(false, true)) Fixture().use { f ->
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            driver.nodes = listOf(UiNode(ref = 5, className = "androidx.recyclerview.widget.RecyclerView",
+                scrollable = true, bounds = bounds, children = listOf(button("条目"))))
+            val stopped = "deadline stopped before next scroll"
+            driver.collectDeadlineReached = true
+            driver.collectScreen = withScreen
+            driver.collectSources = setOf("sample.app")
+            driver.collectStop = RuntimeStop(PlanOutcome.TIMEOUT, stopped)
+            val out = f.core.call(PhoneToolCatalog.RUN, mapOf("screen" to screen.name.lowercase(),
+                "steps" to listOf(mapOf("do" to "collect", "on" to mapOf("role" to "list"), "max_pages" to 2),
+                    mapOf("do" to "key", "key" to "back"))))
+            val result = checkNotNull(out.nativePlanResult)
+            assertTrue(out.isError)
+            assertEquals(PlanOutcome.TIMEOUT, result.outcome)
+            assertEquals(1, result.stoppedAt)
+            assertFalse(result.sourceReadDenied)
+            val row = result.steps.single()
+            assertEquals("collect", row.action)
+            assertTrue(row.completed)
+            assertNotNull(row.resolved)
+            assertEquals(listOf(Triple(1, 2, null)), driver.collectRequests)
+            assertEquals(2, driver.reads)
+            assertTrue(f.actions.isEmpty())
+            assertTrue(f.prompts.isEmpty())
+            val body = "收集到 2 条（翻了 1 页，停下原因：本次手机调用总期限已到）：\n1. row one\n2. row two"
+            val model = Json.parseStrict(mcpText(out)) as Map<*, *>
+            assertEquals("$screen withScreen=$withScreen", mapOf(
+                "native_output" to body, "model_message" to "$body\n\n$stopped"), mapOf(
+                "native_output" to row.output, "model_message" to model["message"]))
+        }
+    }
+
+    @Test fun timeoutCollectionsStillHonorTheFinalSourcePolicy() {
+        for (screen in PhoneScreen.entries) for (withScreen in listOf(false, true)) Fixture().use { f ->
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            driver.nodes = listOf(UiNode(ref = 5, className = "androidx.recyclerview.widget.RecyclerView",
+                scrollable = true, bounds = bounds, children = listOf(button("条目"))))
+            driver.collectDeadlineReached = true
+            driver.collectScreen = withScreen
+            driver.collectSources = setOf("earlier.app", "sample.app")
+            driver.collectStop = RuntimeStop(PlanOutcome.TIMEOUT, "deadline stopped before next scroll")
+            // Batch and dispatch checks pass; revoke the earlier page at final result settlement.
+            driver.afterCollect = {
+                f.policyReadDeniedPackages = listOf("earlier.app")
+                f.policyReadCountdown = 3
+            }
+            val out = f.core.call(PhoneToolCatalog.RUN, mapOf("screen" to screen.name.lowercase(),
+                "steps" to listOf(mapOf("do" to "collect", "on" to mapOf("role" to "list")),
+                    mapOf("do" to "key", "key" to "back"))))
+            val result = checkNotNull(out.nativePlanResult)
+            assertEquals(listOf("earlier.app"), f.policies.denyPackages)
+            assertEquals(PlanOutcome.TIMEOUT, result.outcome)
+            assertTrue(result.sourceReadDenied)
+            assertNull(result.steps.single().output)
+            assertFalse(Json.write(result.toJson()).contains("row one"))
+            assertFalse(mcpText(out).contains("row one"))
+            assertEquals(1, driver.collectRequests.size)
+            assertEquals(2, driver.reads)
+            assertTrue(f.actions.isEmpty())
+            assertTrue(f.prompts.isEmpty())
+        }
+    }
+
+    @Test fun anEarlierSourceStillRestrictsASecondTimedOutCollection() {
+        for (revoke in listOf(false, true)) Fixture().use { f ->
+            f.main.nodes = listOf(UiNode(ref = 5, className = "androidx.recyclerview.widget.RecyclerView",
+                scrollable = true, bounds = bounds, children = listOf(button("条目"))))
+            f.main.collectItems = listOf("first collection")
+            f.main.collectPackage = "final.app"
+            f.main.collectSources = setOf("sample.app")
+            val stopped = "deadline stopped before next scroll"
+            f.main.afterCollect = {
+                f.main.collectItems = listOf("second collection")
+                f.main.collectSources = setOf("final.app")
+                f.main.collectDeadlineReached = true
+                f.main.collectStop = RuntimeStop(PlanOutcome.TIMEOUT, stopped)
+                if (revoke && f.main.collectRequests.size == 2) f.policyReadCountdown = 3
+            }
+            val result = f.run(mapOf("do" to "collect", "on" to mapOf("role" to "list")),
+                mapOf("do" to "collect", "on" to mapOf("role" to "list")),
+                mapOf("do" to "key", "key" to "back"))
+            val out = checkNotNull(f.lastOutput)
+            val plan = checkNotNull(out.nativePlanResult)
+            assertEquals(PlanOutcome.TIMEOUT, plan.outcome)
+            assertEquals(2, plan.stoppedAt)
+            assertEquals(2, plan.steps.size)
+            assertTrue(plan.steps.all { it.completed })
+            assertEquals(revoke, plan.sourceReadDenied)
+            if (revoke) {
+                assertEquals(listOf("sample.app"), f.policies.denyPackages)
+                assertTrue(plan.steps.all { it.output == null })
+                for (text in listOf(Json.write(result), mcpText(out))) {
+                    assertFalse(text.contains("first collection"))
+                    assertFalse(text.contains("second collection"))
+                }
+            } else {
+                val first = "收集到 1 条（翻了 1 页，停下原因：end）：\n1. first collection"
+                val second = "收集到 1 条（翻了 1 页，停下原因：本次手机调用总期限已到）：\n1. second collection"
+                assertEquals(listOf(first, second), plan.steps.map { it.output })
+                assertEquals("$first\n\n$second\n\n$stopped", (Json.parseStrict(mcpText(out)) as Map<*, *>)["message"])
+            }
+            assertEquals(2, f.main.collectRequests.size)
+            assertEquals(3, f.main.reads)
+            assertTrue(f.actions.isEmpty())
+            assertTrue(f.prompts.isEmpty())
+        }
+    }
+
+    @Test fun timeoutCollectionDoesNotPublishDataForOtherTerminalStops() {
+        for (stop in listOf(PlanOutcome.STOPPED, PlanOutcome.DENIED, PlanOutcome.SENSITIVE)) Fixture().use { f ->
+            f.main.nodes = listOf(UiNode(ref = 5, className = "androidx.recyclerview.widget.RecyclerView",
+                scrollable = true, bounds = bounds, children = listOf(button("条目"))))
+            f.main.collectDeadlineReached = true
+            f.main.collectStop = RuntimeStop(stop, "collection stopped")
+            f.run(mapOf("do" to "collect", "on" to mapOf("role" to "list")),
+                mapOf("do" to "key", "key" to "back"))
+            val out = checkNotNull(f.lastOutput)
+            val result = checkNotNull(out.nativePlanResult)
+            assertEquals(stop, result.outcome)
+            assertNull(result.steps.single().output)
+            assertFalse(Json.write(result.toJson()).contains("row one"))
+            assertEquals("collection stopped", (Json.parseStrict(mcpText(out)) as Map<*, *>)["message"])
+            assertTrue(f.actions.isEmpty())
+        }
+    }
+
+    @Test fun timeoutCollectionBodiesDoNotSurviveWorkerRetirement() {
+        for (screen in PhoneScreen.entries) for (revoke in listOf(false, true)) Fixture().use { f ->
+            var drained = false
+            val driver = if (screen == PhoneScreen.MAIN) f.main else f.background
+            driver.nodes = listOf(UiNode(ref = 5, className = "androidx.recyclerview.widget.RecyclerView",
+                scrollable = true, bounds = bounds, children = listOf(button("条目"))))
+            driver.collectDeadlineReached = true
+            driver.collectStop = RuntimeStop(PlanOutcome.TIMEOUT, "deadline stopped before next scroll")
+            driver.collectSources = setOf("earlier.app", "sample.app")
+            driver.afterCollect = {
+                if (revoke) {
+                    f.policyReadDeniedPackages = listOf("earlier.app")
+                    f.policyReadCountdown = 3
+                }
+                // Retire after full Core settlement, before SerialWorker can deliver its value.
+                f.worker.afterDrained(f.tasks) { drained = true; f.worker.retire() }
+            }
+            val out = f.core.call(PhoneToolCatalog.RUN, mapOf("screen" to screen.name.lowercase(),
+                "steps" to listOf(mapOf("do" to "collect", "on" to mapOf("role" to "list")),
+                    mapOf("do" to "key", "key" to "back"))))
+            val result = checkNotNull(out.nativePlanResult)
+            assertTrue(drained)
+            assertEquals(PlanOutcome.STOPPED, result.outcome)
+            assertEquals(revoke, result.sourceReadDenied)
+            assertTrue(result.steps.all { it.output == null && it.resolved == null })
+            assertFalse(Json.write(result.toJson()).contains("row one"))
+            assertFalse(mcpText(out).contains("row one"))
+            assertEquals(1, driver.collectRequests.size)
+            assertTrue(f.actions.isEmpty())
+            assertTrue(f.prompts.isEmpty())
         }
     }
 

@@ -15,7 +15,8 @@ internal class PhoneOperatorBridge(private val clock: () -> Long, private val tr
         fun cancel(invocation: String)
     }
 
-    private data class Step(val name: String, val arguments: Map<String, Any?>, val reply: (ToolOutput) -> Unit) {
+    private data class Step(val name: String, val arguments: Map<String, Any?>, val reply: (ToolOutput) -> Unit,
+                            val exactOpenPackage: Boolean = false) {
         // Only report a known action name while it is in flight, never text or other user-supplied fields.
         val action: String get() {
             if (name != PhoneToolCatalog.RUN) return name
@@ -105,13 +106,21 @@ internal class PhoneOperatorBridge(private val clock: () -> Long, private val tr
         ToolOutput("本次快档调用已中止。请先核对在途动作的结果。", true)) == true // l10n:keep agent tool result
 
     fun step(host: Client, id: String, name: String, arguments: Map<String, Any?>, reply: (ToolOutput) -> Unit) {
-        if (name == PhoneToolCatalog.RUN && ((arguments["steps"] as? List<*>)?.size != 1 || "skill" in arguments)) {
+        val exactOpenPackage = name == OPEN_PACKAGE
+        if (exactOpenPackage && ((arguments["app"] as? String).isNullOrBlank() ||
+            arguments.keys.any { it != "app" && it != "background" } ||
+            "background" in arguments && arguments["background"] !is Boolean)) {
+            reply(ToolOutput("预启动需要应用包名和可选的后台屏标记。", true)) // l10n:keep agent tool result
+            return
+        }
+        val tool = toolName(name)
+        if (tool == PhoneToolCatalog.RUN && ((arguments["steps"] as? List<*>)?.size != 1 || "skill" in arguments)) {
             reply(ToolOutput("快档每次仅执行一步计划。", true)) // l10n:keep agent tool result
             return
         }
         val run = current(host, id)
-        if (run == null || name !in stepNames || name !in PhoneToolCatalog.names ||
-            !run.offer(Step(name, arguments, reply))) reply(stopped())
+        if (run == null || tool !in stepNames || tool !in PhoneToolCatalog.names ||
+            !run.offer(Step(tool, arguments, reply, exactOpenPackage))) reply(stopped())
     }
 
     private inner class Run(val client: Client, val caller: PhoneCaller, val sessions: PhoneTaskSessions,
@@ -160,7 +169,16 @@ internal class PhoneOperatorBridge(private val clock: () -> Long, private val tr
             val plan = result.nativePlanResult.takeIf { name == PhoneToolCatalog.RUN }
             val restricted = plan?.outcome == PlanOutcome.DENIED || plan?.outcome == PlanOutcome.SENSITIVE ||
                 result.readRestricted(name)
-            if (!restricted) return false
+            if (!restricted) {
+                val row = plan?.steps?.singleOrNull()
+                // Keep the already public diagnostic even when a hard stop wins before step bookkeeping.
+                if (plan?.outcome == PlanOutcome.TIMEOUT && row?.step == 1 &&
+                    row.action in setOf("open", "key", "tap", "type", "scroll") &&
+                    result.nativeInterjections.isEmpty() && !userInterjected(result.text, plan)) {
+                    plan.message?.takeIf { it.isNotEmpty() }?.let { runNotice = it }
+                }
+                return false
+            }
             // The completed receipt still limits an unsent hard handoff when engine detachment wins the lock.
             screen.setLength(0)
             hasDeltas = false
@@ -193,6 +211,10 @@ internal class PhoneOperatorBridge(private val clock: () -> Long, private val tr
                 step == null -> if (plan.outcome == PlanOutcome.DONE) "unknown" else plan.outcome.wire
                 !step.completed -> "unknown"
                 step.skipped -> "skipped"
+                result.sensitiveWriteAcknowledged && result.isError && !plan.sourceReadDenied &&
+                    plan.outcome == PlanOutcome.SENSITIVE && plan.stoppedAt == 1 && step.step == 1 &&
+                    step.action == call.action && step.action in setOf("open", "key", "tap", "type", "scroll") ->
+                    "已执行，效果未核实，勿重试 · sensitive" // l10n:keep agent tool result
                 plan.outcome == PlanOutcome.DONE && confirmedScreen == null -> "已收到回执，后屏未确认" // l10n:keep
                 else -> plan.outcome.wire
             }
@@ -407,7 +429,7 @@ internal class PhoneOperatorBridge(private val clock: () -> Long, private val tr
                                 activeName = step.action
                             }
                         }
-                        sessions.run(child, step.name, step.arguments)
+                        sessions.run(child, step.name, step.arguments, exactOpenPackage = step.exactOpenPackage)
                     } catch (_: Exception) {
                         // A native failure can follow a dispatch. Resolve Dart's outstanding step once.
                         cancelAndReport(unavailable())
@@ -431,6 +453,8 @@ internal class PhoneOperatorBridge(private val clock: () -> Long, private val tr
     }
 
     companion object {
+        private const val OPEN_PACKAGE = "openPackage"
+        private fun toolName(name: String) = if (name == OPEN_PACKAGE) PhoneToolCatalog.OPEN else name
         private const val maxRemembered = 32
         private fun continuation(task: PhoneTasks, owner: PhoneTasks.Owner, goal: String,
                                  previous: Continuation?, steps: Any?): Continuation? {
@@ -447,7 +471,7 @@ internal class PhoneOperatorBridge(private val clock: () -> Long, private val tr
             digest()
         }
         private val screenHeader = Regex("""(?:\A|\n\n)(屏幕 (?:[sb]\d+ · |s\d+·))""") // l10n:keep native screen heading
-        private val deltaMarker = Regex("""(?m)^（(?:与 |只列变化：其余 \d+ 项与 )[sb]\d+ 相同，编号不变）$""") // l10n:keep native digest
+        private val deltaMarker = Regex("""(?m)^（(?:与 |(?:只列变化|变化摘要)：其余 \d+ 项与 )[sb]\d+ 相同，编号不变）$""") // l10n:keep native digest
         private val runActions = setOf("read", "open", "tap", "type", "scroll", "key", "wait", "collect")
         private val planReceiptTools = setOf(PhoneToolCatalog.RUN, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE,
             PhoneToolCatalog.SCROLL, PhoneToolCatalog.KEY)
@@ -493,19 +517,20 @@ internal class PhoneOperatorBridge(private val clock: () -> Long, private val tr
 
         fun output(value: ToolOutput, tool: String = PhoneToolCatalog.SCREEN): Map<String, Any?> = linkedMapOf<String, Any?>("text" to value.text,
             "isError" to value.isError).apply {
-            if (value.nativeInterjections.isNotEmpty() && (tool == PhoneToolCatalog.APPS || tool == PhoneToolCatalog.OPEN ||
-                tool == PhoneToolCatalog.RUN && value.nativePlanResult?.sourceReadDenied == true)) {
+            val name = toolName(tool)
+            if (value.nativeInterjections.isNotEmpty() && (name == PhoneToolCatalog.APPS || name == PhoneToolCatalog.OPEN ||
+                name == PhoneToolCatalog.RUN && value.nativePlanResult?.sourceReadDenied == true)) {
                 put("userInterjections", value.nativeInterjections)
             }
-            if (tool == PhoneToolCatalog.OPEN && !value.isError) {
+            if (name == PhoneToolCatalog.OPEN && !value.isError) {
                 value.openedPackage?.let { put("openedPackage", it) }
             }
-            if (value.readRestricted(tool)) put("readRestricted", true)
-            if (tool == PhoneToolCatalog.SCREEN && !value.isError && value.nativeInterjections.isNotEmpty()) {
+            if (value.readRestricted(name)) put("readRestricted", true)
+            if (name == PhoneToolCatalog.SCREEN && !value.isError && value.nativeInterjections.isNotEmpty()) {
                 // Kotlin and Dart string offsets count UTF-16 units. Keep quoted screen-like text out of the observed body.
                 value.bodyWithoutInterjections()?.let { put("screenBodyOffset", value.text.length - it.length) }
             }
-            if (tool == PhoneToolCatalog.RUN) {
+            if (name == PhoneToolCatalog.RUN) {
                 val plan = value.nativePlanResult
                 if (plan != null) {
                     put("planResult", plan.toJson())

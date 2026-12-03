@@ -14,6 +14,25 @@ import org.junit.rules.TemporaryFolder
 
 /** Real Core, worker and safety boundary with contract fakes; no Android stubs or log parsing. */
 class PhoneSkillCoreTest {
+    @Test fun scriptedKeyKeepsItsFreshChangedBaselineForLearning() {
+        val scenario = PhoneDeviceBenchmarks.scenarios().single { it.id == "keyboard-obscures" }
+        PhoneBenchmarkFixture(scenario, BenchmarkWaitPolicy.RUNTIME).use { fixture ->
+            val output = fixture.core.call(PhoneToolCatalog.RUN, mapOf("steps" to listOf(
+                mapOf("do" to "read"),
+                mapOf("do" to "type", "on" to mapOf("text" to "Message", "role" to "input"), "text" to "hello"),
+                mapOf("do" to "key", "key" to "back", "expect" to mapOf("changed" to true)),
+                mapOf("do" to "tap", "on" to mapOf("text" to "Done")),
+            )))
+            val result = checkNotNull(output.nativePlanResult)
+            assertEquals(output.text, PlanOutcome.DONE, result.outcome)
+            assertEquals(PlanCondition.Changed, result.steps[2].satisfiedExpect)
+            assertTrue(result.steps[2].observedPostconditions.toString(),
+                PlanCondition.Changed in result.steps[2].observedPostconditions)
+            assertTrue(output.text, "Completed" in output.text)
+            assertEquals(3, fixture.finish(1, output.text.length.toLong()).dispatches)
+        }
+    }
+
     private class Fixture(worker: SerialWorker = SerialWorker("skill-core-test"),
                           private val clock: () -> Long = SerialWorker::now) : AutoCloseable {
         val tasks = PhoneTasks()
@@ -324,6 +343,23 @@ class PhoneSkillCoreTest {
     }
 
     @Test fun aNaturallyGeneratedDraftReplaysANewInputAndScoresOnlyOnce() {
+        naturallyGeneratedDraft(false)
+    }
+
+    @Test fun aNaturallyGeneratedDraftDoesNotAcceptAnErrorLabelAtTheLearnedResultId() {
+        naturallyGeneratedDraft(false, failedResult = true)
+    }
+
+    @Test fun anInputNameWithAClippedEchoDoesNotRemainInTheSavedParameter() {
+        naturallyGeneratedDraft(true)
+    }
+
+    @Test fun anUnrelatedClippedInputNameRemainsUsefulInTheSavedParameter() {
+        naturallyGeneratedDraft(false, "Search the catalog for products available in the selected collection")
+    }
+
+    private fun naturallyGeneratedDraft(clippedInputName: Boolean, publicInputName: String = "Query",
+        failedResult: Boolean = false) {
         val folder = TemporaryFolder()
         folder.create()
         try {
@@ -337,22 +373,27 @@ class PhoneSkillCoreTest {
             val queryId = "${DeviceFrame.PACKAGE}:id/query"
             val searchId = "${DeviceFrame.PACKAGE}:id/search"
             val resultId = "${DeviceFrame.PACKAGE}:id/result"
-            val detailId = "${DeviceFrame.PACKAGE}:id/detail"
-            val oldInput = "first-private-query-37"
+            val detailId = "${DeviceFrame.PACKAGE}:id/" + if (failedResult) "status" else "detail"
+            val trainingLabel = if (failedResult) "Saved" else "12 results"
+            val replayLabel = if (failedResult) "Save failed" else "3 results"
+            val oldInput = if (clippedInputName) "abcdefghijklmnopqrstuvwxyz".repeat(3) else "first-private-query-37"
             val newInput = "second-private-query-37"
+            val inputName = if (clippedInputName) "Query: $oldInput" else publicInputName
+            val displayedInputName = ScreenFormat.clip(inputName, ScreenFormat.LABEL_CAP)
             val query = mapOf("view_id" to queryId)
             val resultSelector = mapOf("view_id" to resultId)
             val detailSelector = mapOf("view_id" to detailId)
             fun frame(input: String, page: Int): DeviceFrame {
                 val controls = when (page) {
                     0 -> listOf(
-                        UiNode(ref = 1, className = "android.widget.EditText", text = input, desc = "Query",
+                        UiNode(ref = 1, className = "android.widget.EditText", text = input, desc = inputName,
                             viewId = queryId, bounds = Box(0, 20, 300, 80), editable = true, clickable = true),
                         UiNode(ref = 2, className = "android.widget.Button", text = "Search", viewId = searchId,
                             bounds = Box(0, 100, 300, 150), clickable = true))
                     1 -> listOf(UiNode(ref = 3, className = "android.widget.Button", text = "Open result",
                         viewId = resultId, bounds = Box(0, 200, 300, 250), clickable = true))
-                    else -> listOf(UiNode(ref = 4, className = "android.widget.TextView", text = "Result details",
+                    else -> listOf(UiNode(ref = 4, className = "android.widget.TextView",
+                        text = if (input == oldInput) trainingLabel else replayLabel,
                         viewId = detailId, bounds = Box(0, 300, 300, 350)))
                 }
                 val labels = listOf("Catalog", "Recent searches", "Suggestions", "Help").mapIndexed { index, label ->
@@ -374,8 +415,8 @@ class PhoneSkillCoreTest {
                     "expect" to mapOf("text_equals" to mapOf("on" to query, "text" to oldInput))),
                 mapOf("do" to "tap", "on" to mapOf("view_id" to searchId),
                     "expect" to mapOf("exists" to resultSelector)),
-                mapOf("do" to "tap", "on" to resultSelector,
-                    "expect" to mapOf("exists" to detailSelector)))
+                mapOf("do" to "tap", "on" to resultSelector) +
+                    if (failedResult) emptyMap() else mapOf("expect" to mapOf("exists" to detailSelector)))
             val expectedActions = listOf(PhoneTaskTrace.Action.TYPE, PhoneTaskTrace.Action.TAP, PhoneTaskTrace.Action.TAP)
             val detailExpected = PlanCondition.Exists(PlanSelector.Literal(viewId = detailId))
             Fixture(SerialWorker("skill-generated-replay", { clock.now }, { it.await(); true }), { clock.now }).use { f ->
@@ -407,13 +448,17 @@ class PhoneSkillCoreTest {
                     }
                     val trained = f.core.call(PhoneToolCatalog.RUN, mapOf("steps" to steps), trainingOwner)
                     assertFalse(trained.text, trained.isError)
+                    assertTrue(trained.text, trainingLabel in trained.text)
                     val trainingResult = checkNotNull(trained.nativePlanResult)
                     assertEquals(PlanOutcome.DONE, trainingResult.outcome)
                     assertEquals(3, trainingResult.steps.size)
                     assertTrue(trainingResult.steps.all { it.completed && !it.skipped })
                     assertEquals(PlanCondition.TextEquals(PlanSelector.Literal(viewId = queryId), oldInput),
                         trainingResult.steps.first().satisfiedExpect)
-                    assertEquals(detailExpected, trainingResult.steps.last().satisfiedExpect)
+                    assertEquals(PlanSelector.Literal(viewId = queryId), trainingResult.steps.first().resolved)
+                    assertEquals(displayedInputName, trainingResult.steps.first().inputLabel)
+                    assertEquals(if (failedResult) null else detailExpected,
+                        trainingResult.steps.last().satisfiedExpect)
                     trainingDevice.assertFinished()
                     assertEquals(3, trainingDevice.actions)
                     assertEquals(1, nativeCalls)
@@ -439,6 +484,8 @@ class PhoneSkillCoreTest {
                     assertNull(training.plans.single().rejection)
                     assertNotNull(training.plans.single().script)
                     val trainingCost = measurements(trainingDevice)
+                    println("NATURAL_QUERY failed_result=$failedResult phase=training " +
+                        "actions_reads_nodes_wait_clock=$trainingCost last_wait_ms=${trainingResult.steps.last().waitMs}")
                     val offer = onWorker { service.engine(mapOf("op" to "finish", "draft" to true,
                         "observationComplete" to true), source, epoch, training) }
                     val ticket = offer["ticket"] as String
@@ -477,6 +524,15 @@ class PhoneSkillCoreTest {
                     assertEquals(0L, saved.status.uses)
                     assertTrue(store().list().drafts.isEmpty())
                     assertEquals(trainingCost, measurements(trainingDevice))
+                    val savedParameter = PhoneSkillScript.parse(checkNotNull(saved.script)).parameters.single()
+                    val sourceFacts = trainingResult.steps.flatMap { it.clippedSources }
+                    val labelFacts = trainingResult.steps.flatMap { it.inputLabelSources }
+                    println("inputLabelSource clipped=$clippedInputName native=${Json.write(displayedInputName)} " +
+                        "stored=${Json.write(savedParameter.label)} training=$trainingCost nativeCalls=$nativeCalls " +
+                        "globalFacts=${sourceFacts.size} labelFacts=${labelFacts.size} " +
+                        "work=${labelFacts.sumOf { it.work.toLong() }} retained=${labelFacts.sumOf { it.retainedBytes.toLong() }}")
+                    assertTrue(sourceFacts.isEmpty())
+                    assertEquals(if (clippedInputName) parameterName else displayedInputName, savedParameter.label)
 
                     val replayDevice = device(newInput)
                     f.mainDriver = replayDevice
@@ -489,25 +545,33 @@ class PhoneSkillCoreTest {
                     val settledBefore = worker.completions.get()
                     val replayed = f.core.call(PhoneToolCatalog.RUN,
                         mapOf("skill" to saved.document.name, "params" to mapOf(parameterName to newInput)), replayOwner)
-                    assertFalse(replayed.text, replayed.isError)
+                    worker.drained()
+                    val replayStatus = store().get(saved.document.name).status
+                    println("NATURAL_QUERY failed_result=$failedResult phase=replay " +
+                        "actions_reads_nodes_wait_clock=${measurements(replayDevice)} " +
+                        "last_wait_ms=${replayed.nativePlanResult?.steps?.last()?.waitMs} " +
+                        "outcome=${replayed.nativePlanResult?.outcome} uses=${replayStatus.uses} recent=${replayStatus.recent}")
+                    assertTrue(replayed.text, replayLabel in replayed.text)
+                    assertFalse(replayed.text, trainingLabel in replayed.text)
                     val replayResult = checkNotNull(replayed.nativePlanResult)
-                    assertEquals(PlanOutcome.DONE, replayResult.outcome)
+                    assertEquals(replayed.text, if (failedResult) PlanOutcome.EXPECT_FAILED else PlanOutcome.DONE, replayResult.outcome)
+                    if (failedResult) assertTrue(replayed.text, replayed.isError) else assertFalse(replayed.text, replayed.isError)
                     assertEquals(3, replayResult.steps.size)
                     assertTrue(replayResult.steps.all { it.completed && !it.skipped })
                     assertEquals(PlanCondition.TextEquals(PlanSelector.Literal(viewId = queryId), newInput),
                         replayResult.steps.first().satisfiedExpect)
-                    assertEquals(detailExpected, replayResult.steps.last().satisfiedExpect)
+                    assertEquals(if (failedResult) null else detailExpected, replayResult.steps.last().satisfiedExpect)
                     replayDevice.assertFinished() // DeviceTransition also checks the actual Type.text, not only the post-frame.
                     assertEquals(3, replayDevice.actions)
                     assertEquals(2, nativeCalls) // Native plan calls, not provider/model round trips.
                     assertEquals(listOf(0 to 3, 0 to 3), ranges)
-                    worker.drained()
                     assertEquals(preparedBefore + 1, worker.prepares.get())
                     assertEquals(settledBefore + 1, worker.completions.get())
                     assertTrue(worker.failures.toString(), worker.failures.isEmpty())
                     val persisted = store().get(saved.document.name)
                     assertEquals(1L, persisted.status.uses)
-                    assertEquals(listOf("ok"), persisted.status.recent)
+                    val expectedScore = if (failedResult) "miss" else "ok"
+                    assertEquals(listOf(expectedScore), persisted.status.recent)
                     assertEquals(template, Json.write(persisted.script))
 
                     assertTrue(runs.complete(replayOwner, epoch, "completed"))
@@ -520,7 +584,8 @@ class PhoneSkillCoreTest {
                     assertEquals(expectedActions, replay.trace.steps.map { it.action })
                     assertTrue(replay.trace.steps.all { it.receipt == PhoneTaskTrace.Receipt.RETURNED_OK })
                     assertTrue(replay.planCoverageComplete)
-                    assertNull(replay.plans.single().rejection)
+                    assertEquals(if (failedResult) PhoneSkillScriptCompiler.Reason.UNSUCCESSFUL_RUN else null,
+                        replay.plans.single().rejection)
                     assertTrue(replay.replayOnly)
                     assertFalse(replay.hasNaturalUse)
                     val replayCost = measurements(replayDevice)
@@ -531,7 +596,7 @@ class PhoneSkillCoreTest {
                     val afterFinish = store()
                     val finalSaved = afterFinish.get(saved.document.name)
                     assertEquals(1L, finalSaved.status.uses)
-                    assertEquals(listOf("ok"), finalSaved.status.recent)
+                    assertEquals(listOf(expectedScore), finalSaved.status.recent)
                     assertEquals(template, Json.write(finalSaved.script))
                     assertEquals(saved.document, finalSaved.document)
                     assertEquals(saved.history, finalSaved.history)
@@ -540,6 +605,159 @@ class PhoneSkillCoreTest {
                         assertFalse(Json.write(finalSaved.script).contains(value))
                         assertFalse(finalSaved.body.contains(value))
                     }
+                    assertTrue(worker.failures.toString(), worker.failures.isEmpty())
+                }
+            }
+        } finally { folder.delete() }
+    }
+
+    @Test fun anInputNameSourceDoesNotBroadenAnotherCallsAmbiguousSelector() {
+        val folder = TemporaryFolder()
+        folder.create()
+        try {
+            val root = folder.newFolder("rootfs")
+            File(root, "root/.dsh").mkdirs()
+            val native = folder.newFolder("native")
+            fun store() = PhoneSkillStore(root, native, PhoneSkillValidation::clean, PhoneSkillValidation::redactLegacy)
+            val source = store()
+            val firstId = "${DeviceFrame.PACKAGE}:id/first"
+            val nextId = "${DeviceFrame.PACKAGE}:id/next"
+            val sharedId = "${DeviceFrame.PACKAGE}:id/shared"
+            val destinationId = "${DeviceFrame.PACKAGE}:id/destination"
+            val oldValue = "abcdefghijklmnopqrstuvwxyz".repeat(3)
+            val inputName = "Query: $oldValue"
+            val display = ScreenFormat.clip(inputName, ScreenFormat.LABEL_CAP)
+            val first = mapOf("view_id" to firstId)
+            val second = mapOf("view_id" to sharedId, "text" to display)
+            fun frame(page: Int, firstValue: String = "", secondValue: String = ""): DeviceFrame {
+                val controls = if (page == 0) listOf(
+                    UiNode(ref = 1, className = "android.widget.EditText", desc = inputName, text = firstValue,
+                        viewId = firstId, editable = true, clickable = true, bounds = Box(0, 20, 300, 80)),
+                    UiNode(ref = 2, className = "android.widget.Button", text = "Continue", viewId = nextId,
+                        clickable = true, bounds = Box(0, 100, 300, 150)),
+                ) else listOf(
+                    UiNode(ref = 3, className = "android.widget.EditText", text = secondValue,
+                        desc = if (secondValue.isEmpty()) inputName else "Query", viewId = sharedId,
+                        editable = true, clickable = true, bounds = Box(0, 20, 300, 80)),
+                    UiNode(ref = 4, className = "android.widget.EditText", desc = "Other field", viewId = sharedId,
+                        editable = true, clickable = true, bounds = Box(0, 100, 300, 160)),
+                    UiNode(ref = 5, className = "android.widget.TextView", text = "Destination", viewId = destinationId,
+                        bounds = Box(0, 200, 300, 250)),
+                )
+                val labels = listOf("Catalog", "Recent searches", "Suggestions", "Help").mapIndexed { index, label ->
+                    UiNode(ref = index + 10, className = "android.widget.TextView", text = label,
+                        bounds = Box(0, 300 + index * 50, 300, 340 + index * 50))
+                }
+                return DeviceFrame(listOf(UiWindow(1, WindowKind.APP, DeviceFrame.PACKAGE, null,
+                    DeviceFrame.DISPLAY, UiNode(bounds = DeviceFrame.DISPLAY, children = controls + labels))))
+            }
+            val clock = BenchmarkClock()
+            fun device(firstValue: String, secondValue: String) = ScriptedPhoneDriver(clock, frame(0), listOf(
+                DeviceTransition(PhoneToolCatalog.TYPE, firstId, frame(0, firstValue), typed = firstValue),
+                DeviceTransition(PhoneToolCatalog.TAP, nextId, frame(1)),
+                DeviceTransition(PhoneToolCatalog.TYPE, sharedId, frame(1, secondValue = secondValue), typed = secondValue),
+            ), BenchmarkWaitPolicy.RUNTIME)
+            val actions = listOf(
+                mapOf("do" to "type", "on" to first, "text" to oldValue,
+                    "expect" to mapOf("text_equals" to mapOf("on" to first, "text" to oldValue))),
+                mapOf("do" to "tap", "on" to mapOf("view_id" to nextId),
+                    "expect" to mapOf("exists" to mapOf("view_id" to destinationId))),
+                mapOf("do" to "type", "on" to second, "text" to "secondary-private-937",
+                    "expect" to mapOf("text_equals" to mapOf("on" to mapOf("view_id" to sharedId, "index" to 0),
+                        "text" to "secondary-private-937"))),
+            )
+            Fixture(SerialWorker("skill-name-cross-call", { clock.now }, { it.await(); true }), { clock.now }).use { f ->
+                val runs = PhoneSkillRuns(f.core.skillTrace)
+                val service = PhoneSkillService(runs, { true }, {}, { true }, { "Draft a procedure" }, {})
+                val trainingDevice = device(oldValue, "secondary-private-937")
+                f.mainDriver = trainingDevice
+                val key = PhoneSkillRuns.Key("chat", "learn-two-fields")
+                val owner = (f.tasks.begin() as PhoneTasks.Begin.Go).owner
+                val epoch = checkNotNull(runs.start(owner, key.session, key.run))
+                val results = mutableListOf<PhonePlanResult>()
+                val ranges = mutableListOf<Pair<Int?, Int?>>()
+                f.recordPlan = { current, plan, result, start, end ->
+                    results += result
+                    ranges += start to end
+                    runs.recordPlan(current, plan, result, start, end)
+                }
+                // Separate actual calls prevent the navigation step from learning a next-input postcondition.
+                for (action in actions) {
+                    val output = f.core.call(PhoneToolCatalog.RUN, mapOf("steps" to listOf(action)), owner)
+                    assertFalse(output.text, output.isError)
+                    assertEquals(PlanOutcome.DONE, checkNotNull(output.nativePlanResult).outcome)
+                }
+                trainingDevice.assertFinished()
+                assertEquals(3, trainingDevice.actions)
+                assertEquals(listOf(0 to 1, 1 to 2, 2 to 3), ranges)
+                assertEquals(PlanSelector.Literal(viewId = sharedId, text = display), results.last().steps.single().resolved)
+                assertTrue(results.last().steps.single().projectionConflicts.isEmpty())
+                assertTrue(results.all { it.steps.all { step -> step.postconditionClippedSources.isEmpty() } })
+                assertTrue(runs.complete(owner, epoch, "completed"))
+                assertTrue(f.tasks.finish(owner.taskId))
+                val training = checkNotNull(runs.awaitFinish(key, epoch))
+                assertTrue(training.trace.canLearn)
+                assertTrue(training.trace.canDraft)
+                assertNull(training.trace.gap)
+                assertTrue(training.planCoverageComplete)
+                assertEquals(listOf(PhoneTaskTrace.Action.TYPE, PhoneTaskTrace.Action.TAP, PhoneTaskTrace.Action.TYPE),
+                    training.trace.steps.map { it.action })
+                assertTrue(training.trace.steps.all { it.receipt == PhoneTaskTrace.Receipt.RETURNED_OK })
+                assertTrue(training.plans.map { it.rejection }.toString(),
+                    training.plans.all { it.rejection == null && it.script != null })
+                PhoneSkillPlanResolverTest.Worker(source).use { worker ->
+                    f.resolveSkill = { name, params, current, accept ->
+                        PhoneSkillPlanResolver.resolve(name, params, current, runs, worker, accept)
+                    }
+                    fun onWorker(work: () -> Map<String, Any?>): Map<String, Any?> {
+                        val reply = CompletableFuture<Map<String, Any?>>()
+                        worker.complete { current ->
+                            try { check(current); reply.complete(work()) }
+                            catch (failure: Throwable) { reply.completeExceptionally(failure) }
+                        }
+                        return reply.get(5, TimeUnit.SECONDS)
+                    }
+                    val offer = onWorker { service.engine(mapOf("op" to "finish", "draft" to true,
+                        "observationComplete" to true), source, epoch, training) }
+                    val document = PhoneSkillDocument("phone-two-fields", "Two fields", "Enter two fields",
+                        "When entering two fields", listOf(DeviceFrame.PACKAGE),
+                        PhoneSkillDocument.englishHeadings.mapValues { "Enter a value, continue, and enter the next value." }, true)
+                    val response = document.render("trial", "learned", null)
+                        .replace("state: trial\ndisable-model-invocation: true\nuser-invocable: false\n", "")
+                    assertTrue(onWorker { service.engine(mapOf("op" to "offer", "ticket" to offer["ticket"],
+                        "response" to response), source, epoch, null) }.isEmpty())
+                    val draft = source.list().drafts.single()
+                    assertNotNull(draft.script)
+                    onWorker { service.ui("skills.accept", mapOf("draftId" to draft.id), source) }
+                    val saved = store().get(draft.document.name)
+                    assertEquals(Json.write(draft.script), Json.write(saved.script))
+                    val script = PhoneSkillScript.parse(checkNotNull(saved.script))
+                    assertEquals(2, script.parameters.size)
+                    val firstName = (script.steps.first()["text"] as Map<*, *>)["parameter"] as String
+                    val secondName = (script.steps.last()["text"] as Map<*, *>)["parameter"] as String
+                    println("inputNameCrossCall sources=${results.map { it.steps.single().clippedSources.size }} " +
+                        "labelSources=${results.map { it.steps.single().inputLabelSources.size }} " +
+                        "savedTarget=${Json.write(script.steps.last()["on"])} " +
+                        "training=[${trainingDevice.actions},${trainingDevice.screenReads},${trainingDevice.captureNodes},${clock.waitMs},${clock.now}]")
+                    assertEquals(second, script.steps.last()["on"])
+                    assertTrue(script.parameters.all { it.label == it.name })
+                    val replayDevice = device("new primary", "new destination")
+                    f.mainDriver = replayDevice
+                    val replayKey = PhoneSkillRuns.Key("chat", "replay-two-fields")
+                    val replayOwner = (f.tasks.begin() as PhoneTasks.Begin.Go).owner
+                    assertEquals(epoch, checkNotNull(runs.start(replayOwner, replayKey.session, replayKey.run)))
+                    val replayed = f.core.call(PhoneToolCatalog.RUN, mapOf("skill" to saved.document.name,
+                        "params" to mapOf(firstName to "new primary", secondName to "new destination")), replayOwner)
+                    worker.drained()
+                    val actual = checkNotNull(replayed.nativePlanResult)
+                    val accounted = store().get(saved.document.name).status
+                    println("inputNameCrossCall replay=${actual.outcome} stoppedAt=${actual.stoppedAt} " +
+                        "actions=${replayDevice.actions} uses=${accounted.uses} recent=${accounted.recent}")
+                    assertEquals(replayed.text, PlanOutcome.DONE, actual.outcome)
+                    replayDevice.assertFinished()
+                    assertEquals(3, replayDevice.actions)
+                    assertEquals(1L, accounted.uses)
+                    assertEquals(listOf("ok"), accounted.recent)
                     assertTrue(worker.failures.toString(), worker.failures.isEmpty())
                 }
             }
@@ -920,6 +1138,190 @@ class PhoneSkillCoreTest {
                 f.device.captureNodes, f.clock.waitMs, f.clock.now))
             assertEquals(2, f.calls.size)
             assertTrue(f.worker.failures.toString(), f.worker.failures.isEmpty())
+        }
+    }
+
+    @Test fun aNewClippedPostconditionUsesItsOwnAfterCaptureBeforeRecording() {
+        val input = "x".repeat(400)
+        val queryId = "${DeviceFrame.PACKAGE}:id/query"
+        fun frame(typed: Boolean, saved: Boolean): DeviceFrame {
+            val controls = listOf(
+                UiNode(ref = 1, className = "android.widget.EditText", text = if (typed) input else "", desc = "Query",
+                    viewId = queryId, bounds = Box(0, 20, 300, 80), editable = true, clickable = true),
+                UiNode(ref = 2, className = "android.widget.Button", text = "Search",
+                    bounds = Box(0, 100, 300, 150), clickable = true),
+            ) + if (saved) listOf(UiNode(ref = 3, className = "android.widget.TextView", text = "Saved: $input",
+                bounds = Box(0, 200, 300, 250))) else emptyList()
+            val labels = listOf("Catalog", "Recent searches", "Suggestions", "Help").mapIndexed { index, label ->
+                UiNode(ref = index + 10, className = "android.widget.TextView", text = label,
+                    bounds = Box(0, 400 + index * 50, 300, 440 + index * 50))
+            }
+            return DeviceFrame(listOf(UiWindow(1, WindowKind.APP, DeviceFrame.PACKAGE, null,
+                DeviceFrame.DISPLAY, UiNode(bounds = DeviceFrame.DISPLAY, children = controls + labels))))
+        }
+        val clock = BenchmarkClock()
+        val device = ScriptedPhoneDriver(clock, frame(false, false), listOf(
+            DeviceTransition(PhoneToolCatalog.TAP, queryId, frame(false, false), readyMs = 0, eventsMs = listOf(0)),
+            DeviceTransition(PhoneToolCatalog.TYPE, queryId, frame(true, false), readyMs = 0, eventsMs = listOf(0), typed = input),
+            DeviceTransition(PhoneToolCatalog.TAP, null, frame(true, true), readyMs = 0, eventsMs = listOf(0)),
+        ), BenchmarkWaitPolicy.RUNTIME)
+        Fixture(SerialWorker("skill-postcondition-source", { clock.now }, { it.await(); true }), { clock.now }).use { f ->
+            f.mainDriver = device
+            val runs = PhoneSkillRuns(f.core.skillTrace)
+            val key = PhoneSkillRuns.Key("chat", "postcondition-source")
+            val owner = (f.tasks.begin() as PhoneTasks.Begin.Go).owner
+            val epoch = checkNotNull(runs.start(owner, key.session, key.run))
+            val calls = mutableListOf<PhoneSkillScriptCompiler.Run>()
+            f.recordPlan = { actualOwner, plan, result, start, end ->
+                calls += PhoneSkillScriptCompiler.Run(plan, result)
+                runs.recordPlan(actualOwner, plan, result, start, end)
+            }
+            val app = mapOf("app" to DeviceFrame.PACKAGE)
+            val returned = f.core.call(PhoneToolCatalog.RUN, mapOf("steps" to listOf(
+                mapOf("do" to "tap", "on" to mapOf("view_id" to queryId), "expect" to app),
+                mapOf("do" to "type", "on" to mapOf("view_id" to queryId), "text" to input, "expect" to app),
+                mapOf("do" to "tap", "on" to mapOf("text" to "Search", "role" to "button"), "expect" to app),
+            )), owner)
+            assertFalse(returned.text, returned.isError)
+            assertEquals(PlanOutcome.DONE, returned.nativePlanResult?.outcome)
+            assertEquals(3, device.actions)
+            device.assertFinished()
+            val actual = calls.single().result.steps.last()
+            val display = "Saved: " + "x".repeat(52) + "…"
+            assertEquals(listOf(PlanCondition.Exists(PlanSelector.Literal(text = display, role = "text")),
+                PlanCondition.Changed), actual.observedPostconditions)
+            assertTrue(actual.clippedSources.isEmpty()) // Search is ordinary; no dispatch witness can explain the after label.
+            val counters = listOf(device.actions.toLong(), device.screenReads.toLong(), device.captureNodes, clock.waitMs, clock.now)
+            println("POSTCONDITION_SOURCE actions_reads_nodes_wait_clock=$counters")
+            assertTrue(runs.complete(owner, epoch, "completed"))
+            assertTrue(f.tasks.finish(owner.taskId))
+            val completed = checkNotNull(runs.awaitFinish(key, epoch))
+            assertTrue(completed.trace.canLearn)
+            assertTrue(completed.planCoverageComplete)
+            val prepared = completed.plans.single()
+            assertNull(prepared.rejection)
+            val script = checkNotNull(prepared.script)
+            val expected = PlanCondition.AllOf(listOf(PlanCondition.App(DeviceFrame.PACKAGE), PlanCondition.Changed))
+            assertEquals(Json.write(script.toMap()), expected,
+                script.bind(mapOf(script.parameters.single().name to "replacement")).steps.last().expect)
+            val direct = PhoneSkillScriptCompiler.compile(completed.trace, calls)
+            assertTrue(direct.toString(), direct is PhoneSkillScriptCompiler.Result.Ready)
+            assertEquals(expected, (direct as PhoneSkillScriptCompiler.Result.Ready).script
+                .bind(mapOf(direct.script.parameters.single().name to "replacement")).steps.last().expect)
+            assertEquals(counters,
+                listOf(device.actions.toLong(), device.screenReads.toLong(), device.captureNodes, clock.waitMs, clock.now))
+        }
+    }
+
+    @Test fun aClippedResultEchoOnlyKeepsAnUnambiguousActionSelector() = clippedResultEcho("")
+
+    @Test fun aPrefixClippedBeforeDispatchUsesOnlyItsVerifiedCompleteInputSuffix() = clippedResultEcho("Saved ")
+
+    private fun clippedResultEcho(prefix: String) {
+        for (duplicate in listOf(false, true)) {
+            val input = "orchard path ".repeat(30).trim()
+            val displayed = prefix + input
+            val clipped = ScreenFormat.clip(displayed, ScreenFormat.LABEL_CAP)
+            val queryId = "${DeviceFrame.PACKAGE}:id/query"
+            val searchId = "${DeviceFrame.PACKAGE}:id/search"
+            val resultId = "${DeviceFrame.PACKAGE}:id/result"
+            fun frame(page: Int): DeviceFrame {
+                val controls = when (page) {
+                    0 -> listOf(UiNode(ref = 1, className = "android.widget.EditText", desc = "Query",
+                        viewId = queryId, bounds = Box(0, 20, 300, 80), editable = true, clickable = true),
+                        UiNode(ref = 2, className = "android.widget.Button", text = "Search", viewId = searchId,
+                            bounds = Box(0, 100, 300, 150), clickable = true))
+                    1 -> listOf(UiNode(ref = 3, className = "android.widget.Button", text = displayed,
+                        viewId = resultId, bounds = Box(0, 200, 300, 250), clickable = true)) +
+                        if (duplicate) listOf(UiNode(ref = 4, className = "android.widget.Button", text = "Another result",
+                            viewId = resultId, bounds = Box(0, 260, 300, 310), clickable = true)) else emptyList()
+                    else -> listOf(UiNode(ref = 5, className = "android.widget.TextView", text = "Result details",
+                        bounds = Box(0, 320, 300, 370)))
+                }
+                val labels = listOf("Catalog", "Recent searches", "Suggestions", "Help").mapIndexed { index, label ->
+                    UiNode(ref = index + 10, className = "android.widget.TextView", text = label,
+                        bounds = Box(0, 400 + index * 50, 300, 440 + index * 50))
+                }
+                return DeviceFrame(listOf(UiWindow(1, WindowKind.APP, DeviceFrame.PACKAGE, null,
+                    DeviceFrame.DISPLAY, UiNode(bounds = DeviceFrame.DISPLAY, children = controls + labels))))
+            }
+            val resultFrame = frame(1)
+            val formatted = ScreenFormat.format(ScreenInput("s0", DeviceFrame.LABEL, DeviceFrame.PACKAGE,
+                400, 800, false, resultFrame.windows))
+            val full = PlanSelector.Literal(text = clipped, viewId = resultId, role = "button")
+            assertTrue(PhoneSelector.resolve(full, formatted) is SelectorResolution.Found)
+            val projected = PhoneSelector.resolve(full.copy(text = null), formatted)
+            assertEquals(duplicate, projected is SelectorResolution.Ambiguous)
+            val clock = BenchmarkClock()
+            val device = ScriptedPhoneDriver(clock, frame(0), listOf(
+                DeviceTransition(PhoneToolCatalog.TYPE, queryId, frame(0), readyMs = 0, eventsMs = listOf(0), typed = input),
+                DeviceTransition(PhoneToolCatalog.TAP, searchId, resultFrame, readyMs = 0, eventsMs = listOf(0)),
+                DeviceTransition(PhoneToolCatalog.TAP, resultId, frame(2), readyMs = 0, eventsMs = listOf(0))),
+                BenchmarkWaitPolicy.RUNTIME)
+            Fixture(SerialWorker("skill-clipped-selector", { clock.now }, { it.await(); true }), { clock.now }).use { f ->
+                val runs = PhoneSkillRuns(f.core.skillTrace)
+                f.mainDriver = device
+                val key = PhoneSkillRuns.Key("chat", "clipped-selector")
+                val owner = (f.tasks.begin() as PhoneTasks.Begin.Go).owner
+                val epoch = checkNotNull(runs.start(owner, key.session, key.run))
+                val calls = mutableListOf<PhoneSkillScriptCompiler.Run>()
+                f.recordPlan = { actualOwner, plan, result, start, end ->
+                    calls += PhoneSkillScriptCompiler.Run(plan, result, result.steps.associate { step ->
+                        step.step to PhoneSkillScriptCompiler.Observation(step.packageAfter, step.satisfiedExpect)
+                    })
+                    runs.recordPlan(actualOwner, plan, result, start, end)
+                }
+                val expected = mapOf("app" to DeviceFrame.PACKAGE)
+                val returned = f.core.call(PhoneToolCatalog.RUN, mapOf("steps" to listOf(
+                    mapOf("do" to "type", "on" to mapOf("view_id" to queryId), "text" to input, "expect" to expected),
+                    mapOf("do" to "tap", "on" to mapOf("view_id" to searchId), "expect" to expected),
+                    mapOf("do" to "tap", "on" to full.toJson(), "expect" to expected))), owner)
+                assertFalse(returned.text, returned.isError)
+                assertEquals(PlanOutcome.DONE, returned.nativePlanResult?.outcome)
+                assertEquals(3, device.actions)
+                device.assertFinished()
+                val counters = listOf(device.actions.toLong(), device.screenReads.toLong(), device.captureNodes, clock.waitMs, clock.now)
+                println("CLIPPED_SELECTOR duplicate=$duplicate actions_reads_nodes_wait_clock=$counters")
+                assertTrue(runs.complete(owner, epoch, "completed"))
+                assertTrue(f.tasks.finish(owner.taskId))
+                val completed = checkNotNull(runs.awaitFinish(key, epoch))
+                assertTrue(completed.trace.canDraft)
+                assertTrue(completed.planCoverageComplete)
+                val prepared = completed.plans.single()
+                val direct = PhoneSkillScriptCompiler.compile(completed.trace, calls)
+                if (duplicate) {
+                    assertNull(prepared.script)
+                    assertEquals(PhoneSkillScriptCompiler.Reason.MISSING_RESOLUTION, prepared.rejection)
+                    assertEquals(PhoneSkillScriptCompiler.Result.Rejected(PhoneSkillScriptCompiler.Reason.MISSING_RESOLUTION), direct)
+                } else {
+                    assertNull(prepared.rejection)
+                    val script = checkNotNull(prepared.script)
+                    assertFalse(script.toMap().toString().contains(clipped))
+                    assertTrue(direct is PhoneSkillScriptCompiler.Result.Ready)
+                    val action = script.bind(mapOf(script.parameters.single().name to "new query")).steps.last().action as PlanAction.Tap
+                    assertTrue(PhoneSelector.resolve(action.on, formatted) is SelectorResolution.Found)
+                }
+                val folder = TemporaryFolder()
+                folder.create()
+                try {
+                    val root = folder.newFolder("rootfs")
+                    File(root, "root/.dsh").mkdirs()
+                    val native = folder.newFolder("native")
+                    fun store() = PhoneSkillStore(root, native, PhoneSkillValidation::clean, PhoneSkillValidation::redactLegacy)
+                    val document = PhoneSkillDocument("phone-clipped-query", "Search catalog", "Open a search result",
+                        "When searching the catalog", listOf(DeviceFrame.PACKAGE),
+                        PhoneSkillDocument.englishHeadings.mapValues { "Enter a query, search, and open a result." }, true)
+                    val source = store()
+                    val draft = source.putDraft(document, PhoneSkillOrigin(key.session, owner.taskId), script = prepared.script?.toMap())
+                    source.accept(draft.id)
+                    val saved = store().get(document.name)
+                    assertEquals(!duplicate, saved.script != null)
+                    assertFalse(saved.body.contains(input))
+                    assertFalse(saved.script?.toString().orEmpty().contains(clipped))
+                } finally { folder.delete() }
+                assertEquals(counters,
+                    listOf(device.actions.toLong(), device.screenReads.toLong(), device.captureNodes, clock.waitMs, clock.now))
+            }
         }
     }
 

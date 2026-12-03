@@ -2,6 +2,9 @@ package io.github.ccch1mneyyy.dsh_app.phone.runtime
 
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.ElementKind
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.ScreenElement
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillPostconditions
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillSelectorProjection
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillClippedSources
 
 /** Sequential execution only; physical actions and their authorization stay in the host. */
 internal class PhoneInterpreter(
@@ -61,6 +64,7 @@ internal class PhoneInterpreter(
                 check()?.let { return finish(it.outcome, number, reason = it.message) }
                 val started = host.nowMs()
                 var resolved: PlanSelector.Literal? = null
+                var targetRecordable = true
                 var resolveNodes: Long? = 0
                 var resolveEvents: Long? = 0
                 fun record(resolveMs: Long, dispatch: RuntimeDispatch? = null, elapsed: Long = 0,
@@ -75,7 +79,7 @@ internal class PhoneInterpreter(
                         waitEventCount = if (dispatch == null) resolveEvents else addCounts(resolveEvents, dispatch.waitEventCount),
                         treeNodeVisits = if (dispatch == null) resolveNodes else addCounts(resolveNodes, dispatch.treeNodeVisits),
                         targetSensitive = dispatch?.targetSensitive, inputLabel = dispatch?.inputLabel,
-                        localActions = dispatch?.localActions.orEmpty())
+                        localActions = dispatch?.localActions.orEmpty(), targetRecordable = targetRecordable)
                     checkpoint()
                 }
                 val step = when (val bound = item.bound) {
@@ -127,7 +131,11 @@ internal class PhoneInterpreter(
                 var target: ScreenElement? = null
                 if (!legacy && selector != null) {
                     when (val found = PhoneSelector.resolve(selector, frame!!.formatted)) {
-                        is SelectorResolution.Found -> { target = found.element; resolved = found.resolved }
+                        is SelectorResolution.Found -> {
+                            target = found.element
+                            resolved = found.resolved.takeIf { found.recordable }
+                            targetRecordable = found.recordable
+                        }
                         SelectorResolution.NotFound -> {
                             record(item.bindMs + host.nowMs() - started, skipped = step.optional)
                             if (step.optional) continue
@@ -153,8 +161,9 @@ internal class PhoneInterpreter(
                             val found = PhoneSelector.resolve(PlanSelector.Id(current.snapshot.id, focus.id),
                                 current.formatted, current.snapshot.id) as SelectorResolution.Found
                             target = focus
-                            resolved = found.resolved
-                            action = action.copy(on = resolved)
+                            resolved = found.resolved.takeIf { found.recordable }
+                            targetRecordable = found.recordable
+                            action = action.copy(on = found.resolved)
                         }
                         else -> {
                             record(item.bindMs + host.nowMs() - started)
@@ -167,27 +176,56 @@ internal class PhoneInterpreter(
                 val dispatchFrame = frame.takeIf { frameCurrent }
                 val selectorFrames = listOfNotNull(previousFrame, dispatchFrame)
                 var before = dispatchFrame.takeUnless { needsDispatchBaseline }
-                val dispatchExpectation = (step.expect as? PlanCondition.Exists).takeIf {
-                    action is PlanAction.Tap || action is PlanAction.Scroll || action is PlanAction.Type && !action.submit
+                val dispatchExpectation = when (val expected = step.expect) {
+                    is PlanCondition.Exists -> expected.takeIf {
+                        action is PlanAction.Tap || action is PlanAction.Scroll || action is PlanAction.Type && !action.submit
+                    }
+                    is PlanCondition.Gone -> expected.takeIf { action is PlanAction.Tap }
+                    else -> null
                 }
                 var expectMetAtDispatch: Boolean? = null
+                var observedBefore: RuntimeFrame? = null
+                val projectedTarget = resolved?.takeIf {
+                    (action is PlanAction.Tap || action is PlanAction.Type) && PhoneSkillSelectorProjection.mayBeClipped(it)
+                }
+                var projectionConflicts = emptyList<Int>()
+                var clippedSources = emptyList<PhoneSkillClippedSources.Fact>()
+                var inputLabelFrame: RuntimeFrame? = null
                 val wait = RuntimeWait(remainingMs, step.timeoutMs,
                     condition?.let { expected -> { current: RuntimeFrame ->
                         rememberOcr(current)
                         RuntimeConditions.check(expected, current, before, selectorFrames, knownOcrSelectors)
                     } },
-                    onBeforeDispatch = if (needsDispatchBaseline) { fresh -> before = fresh; rememberOcr(fresh) } else null,
-                    onDispatchObservation = dispatchExpectation?.let { expected -> { fresh: RuntimeFrame? ->
-                        rememberOcr(fresh)
-                        expectMetAtDispatch = fresh?.let { current ->
+                    onBeforeDispatch = if (needsDispatchBaseline) { fresh ->
+                        before = fresh; rememberOcr(fresh)
+                        observedBefore = fresh
+                    } else null,
+                    onDispatchObservation = if (!legacy || dispatchExpectation != null || projectedTarget != null) { fresh ->
+                        if (fresh != null) observedBefore = fresh
+                        if (action is PlanAction.Type) inputLabelFrame = fresh
+                        if (dispatchExpectation != null || projectedTarget != null) rememberOcr(fresh)
+                        if (projectedTarget != null && target != null)
+                            projectionConflicts = PhoneSkillSelectorProjection.observe(projectedTarget, target, fresh)
+                        if (projectedTarget != null && target != null)
+                            clippedSources = PhoneSkillClippedSources.observe(projectedTarget, target, fresh)
+                        expectMetAtDispatch = dispatchExpectation?.let { expected -> fresh?.let { current ->
+                            val opposite = when (expected) {
+                                is PlanCondition.Exists -> PlanCondition.Gone(expected.selector)
+                                is PlanCondition.Gone -> PlanCondition.Exists(expected.selector)
+                                else -> null
+                            }
                             when {
                                 RuntimeConditions.check(expected, current, before, selectorFrames, knownOcrSelectors) == ConditionCheck.Met -> true
-                                RuntimeConditions.check(PlanCondition.Gone(expected.selector), current, before,
+                                opposite != null && RuntimeConditions.check(opposite, current, before,
                                     selectorFrames, knownOcrSelectors) == ConditionCheck.Met -> false
                                 else -> null
                             }
-                        }
-                    } })
+                        } }
+                    } else null,
+                    onExistingDispatchCapture = if (!legacy) { fresh ->
+                        observedBefore = fresh
+                        if (action is PlanAction.Type) inputLabelFrame = fresh
+                    } else null)
                 val resolveMs = item.bindMs + host.nowMs() - started
                 check()?.let {
                     record(resolveMs)
@@ -196,7 +234,7 @@ internal class PhoneInterpreter(
                 val dispatchedAt = host.nowMs()
                 results += PlanStepResult(number, original.action.name, resolved,
                     if (original.action is PlanAction.Type) "text_$number" else null,
-                    resolveMs, actMs = null, waitMs = null, completed = false)
+                    resolveMs, actMs = null, waitMs = null, completed = false, targetRecordable = targetRecordable)
                 checkpoint()
                 // This step's fresh public capture may already contain the requested OCR fact.
                 // Private native polling cannot reproduce those visual elements; do not discard
@@ -237,9 +275,32 @@ internal class PhoneInterpreter(
                 }
                 // Publish postconditions together only after the returned frame has passed
                 // every required check. Failed, skipped and unacknowledged steps keep none.
+                fun publishedCondition(value: PlanCondition?): PlanCondition? {
+                    val public = value?.publicCondition() ?: return null
+                    if (public == value) return public
+                    val publicOcr = knownOcrSelectors.map {
+                        (it as? PlanSelector.Literal)?.publicLiteral() ?: it
+                    }.toSet()
+                    // The wire predicate can hold after its public ordinal no longer does.
+                    return public.takeIf {
+                        RuntimeConditions.check(it, frame!!, before, selectorFrames, publicOcr) == ConditionCheck.Met
+                    }
+                }
+                val inputLabelSources = if (!legacy && action is PlanAction.Type && clippedSources.isEmpty() &&
+                    resolved != null && target != null) PhoneSkillClippedSources.observeInputLabel(resolved, target,
+                        inputLabelFrame, dispatch.inputLabel) else emptyList()
+                val afterFrame = frame.takeIf { frameCurrent }
+                val postconditions = if (legacy) emptyList() else PhoneSkillPostconditions.observe(action, resolved,
+                    (prepared.getOrNull(index + 1)?.bound as? Bound.Value<PlanStep>)?.value?.action?.let(::selector),
+                    observedBefore, afterFrame)
                 results[results.lastIndex] = results.last().copy(
-                    packageAfter = frame.takeIf { frameCurrent }?.snapshot?.packageName,
-                    satisfiedExpect = step.expect, satisfiedUntil = (action as? PlanAction.Wait)?.until, expectMetAtDispatch = expectMetAtDispatch)
+                    packageAfter = afterFrame?.snapshot?.packageName,
+                    satisfiedExpect = publishedCondition(step.expect),
+                    satisfiedUntil = publishedCondition((action as? PlanAction.Wait)?.until),
+                    expectMetAtDispatch = expectMetAtDispatch, projectionConflicts = projectionConflicts, clippedSources = clippedSources,
+                    inputLabelSources = inputLabelSources,
+                    observedPostconditions = postconditions,
+                    postconditionClippedSources = PhoneSkillClippedSources.observePostconditions(postconditions, afterFrame))
                 checkpoint()
             } catch (error: InterruptedException) {
                 if (legacy) throw error

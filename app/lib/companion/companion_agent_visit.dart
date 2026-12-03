@@ -384,6 +384,7 @@ class _CompanionAgentVisit {
       (residentUi != null || (window?.attached == true && window!.ui.mounted));
 
   DateTime? lastUserInteractionAt;
+  int? lastUserInteractionElapsedMs;
 
   CompanionPendingRawErase? get pendingRawErase =>
       active ? memory?.pendingRawErase(this, characterId: characterId) : null;
@@ -694,6 +695,7 @@ class _CompanionAgentVisit {
     final noticeReply = notices?.replyContext(raw, retrySource: retrySource?['id'] as String?);
     notices?.invalidate(keepReply: true);
     lastUserInteractionAt = DateTime.now();
+    lastUserInteractionElapsedMs = agent.screenElapsedMs;
     acted();
     memory?.cancelWork();
     final previous = retrySource;
@@ -1144,7 +1146,7 @@ class _CompanionAgentVisit {
     String? app,
     String? scene,
   }) {
-    final said = companionWithoutMarks(line);
+    final said = _screenLineWords(line);
     final owner = memory;
     if (owner != null && said.isNotEmpty) {
       final now = clock();
@@ -1291,6 +1293,7 @@ class _CompanionAgentVisit {
   void event(String type) {
     if (const {'pet', 'snack', 'play'}.contains(type)) {
       lastUserInteractionAt = DateTime.now();
+      lastUserInteractionElapsedMs = agent.screenElapsedMs;
       recordInteraction(type);
     }
     final owner = keeper;

@@ -20,6 +20,7 @@ import android.content.Intent
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.ImageGeometry
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.ImageObservation
 import io.github.ccch1mneyyy.dsh_app.phone.a11y.VisualFrame
+import io.github.ccch1mneyyy.dsh_app.phone.a11y.ScreenFormat
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -34,6 +35,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.Trace
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneAppIdentity
+import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillClippedSources
 import io.github.ccch1mneyyy.dsh_app.phone.ActionDeadline
 import android.text.InputType
 import android.util.SparseArray
@@ -356,7 +358,7 @@ class PrivilegedDisplayCore internal constructor(
         var beforeIdentity: PhoneAppIdentity? = null
         var beforeTree: DispatchTree? = null
         val keepBefore: ((TreeRead) -> Unit)? = if (captureBefore) { read ->
-            beforeTree = DispatchTree(read.elements, read.complete, read.hasSecrets)
+            beforeTree = DispatchTree(read.elements, read.complete, read.hasSecrets, request.getInt(Proto.ELEMENT, 0))
         } else null
         when (op) {
             Proto.OP_CREATE, Proto.OP_LAUNCH -> {
@@ -1083,7 +1085,7 @@ class PrivilegedDisplayCore internal constructor(
         // A read must report its failure; observation after an already-dispatched write
         // must not turn that write into a failed action that a caller might replay.
         val tree = if (requireTree) treeResult.getOrThrow() else treeResult.getOrNull()
-        if (captureResult.isSuccess && shot == null) {
+        if (captureResult.isSuccess && shot == null && tree?.elements.isNullOrEmpty()) {
             if (requireTree) throw Fault("frameNotReady")
             // The action already happened. Never make the caller replay it for an absent frame.
             response.putBoolean(Proto.FRAME_NOT_READY, true)
@@ -1091,6 +1093,9 @@ class PrivilegedDisplayCore internal constructor(
             response.putInt(Proto.COUNT, 0)
             return
         }
+        // A fresh native tree remains usable without pixels, including a bounded null capture.
+        // This is not evidence of FLAG_SECURE and grants no image-based action.
+        if (shot == null && !tree?.elements.isNullOrEmpty()) response.putBoolean(Proto.IMAGE_UNAVAILABLE, true)
         // The screenshot contains the whole viewport, including nodes beyond the emitted
         // text prefix. Never attach it when secrets were found or the scan was incomplete.
         // The typing unlock changes permission to write, never permission to reveal a secret.
@@ -1149,7 +1154,8 @@ class PrivilegedDisplayCore internal constructor(
         }
     }
 
-    private data class DispatchTree(val elements: List<BgNode>, val complete: Boolean, val hasSecrets: Boolean)
+    private data class DispatchTree(val elements: List<BgNode>, val complete: Boolean, val hasSecrets: Boolean,
+                                    val targetId: Int)
 
     private fun dispatchReadPackages(packageName: String, elements: List<BgNode>): Array<String>? {
         val sources = linkedSetOf(packageName)
@@ -1167,13 +1173,29 @@ class PrivilegedDisplayCore internal constructor(
             val sources = dispatchReadPackages(identity.packageName, tree.elements) ?: return@encode null
             val payload = detailedElements(tree.elements, tree.complete).apply {
                 putInt(Proto.DISPATCH_OBSERVATION_VERSION, 1)
+                putBoolean(Proto.PORTRAIT, height >= width)
                 putInt(Proto.TARGET_IDENTITY_VERSION, 1)
                 putString(Proto.PKG, identity.packageName)
                 putInt(Proto.TARGET_UID, identity.uid)
                 putBoolean(Proto.DISPATCH_HAS_SECRETS, tree.hasSecrets)
                 putStringArray(Proto.DISPATCH_READ_PACKAGES, sources)
             }
-            payload.takeIf { Bundles.marshal(it).size <= BackgroundTree.DETAIL_PARCEL_BYTES }
+            if (Bundles.marshal(payload).size > BackgroundTree.DETAIL_PARCEL_BYTES) return@encode null
+            if (tree.complete && !tree.hasSecrets && tree.targetId in 1..payload.getInt(Proto.COUNT)) {
+                val facts = BackgroundDispatchObservation.clippedSources(tree.elements.map { element ->
+                    BackgroundDispatchObservation.LabelSource(element.label, element.labelSource, element.indent,
+                        element.flags and Proto.FLAG_SCROLLABLE != 0)
+                }, tree.targetId)
+                if (facts.isNotEmpty()) {
+                    payload.putInt(Proto.DISPATCH_CLIPPED_SOURCE_TARGET, tree.targetId)
+                    payload.putByteArray(Proto.DISPATCH_CLIPPED_SOURCES, PhoneSkillClippedSources.encode(facts))
+                    if (Bundles.marshal(payload).size > BackgroundTree.DETAIL_PARCEL_BYTES) {
+                        payload.remove(Proto.DISPATCH_CLIPPED_SOURCE_TARGET)
+                        payload.remove(Proto.DISPATCH_CLIPPED_SOURCES)
+                    }
+                }
+            }
+            payload
         }, publish = { response.putBundle(Proto.DISPATCH_OBSERVATION, it) })
     }
 
@@ -1478,7 +1500,8 @@ class PrivilegedDisplayCore internal constructor(
     // ---- UiAutomation control-tree read ------------------------------------
 
     private class TreeRead(val targetId: Int = 0, val inspectVisual: Boolean = false,
-                           val targetEvidence: SelfCheckTargetEvidence? = null, coordinates: Boolean = false) {
+                           val targetEvidence: SelfCheckTargetEvidence? = null, coordinates: Boolean = false,
+                           val captureSources: Boolean = false) {
         val coordinateDigest: MessageDigest? = if (coordinates) MessageDigest.getInstance("SHA-256") else null
         val coordinateNodes: ArrayList<VisualNode>? = if (coordinates) ArrayList() else null
         val coordinateElementIds = HashMap<Int, Int>()
@@ -1522,11 +1545,11 @@ class PrivilegedDisplayCore internal constructor(
             throw Fault(e.code)
         }
 
-    private fun readTree(displayId: Int, pkg: String, scanOtherWindows: Boolean = false, inspectVisual: Boolean = false, targetEvidence: SelfCheckTargetEvidence? = null, coordinates: Boolean = false): TreeRead {
+    private fun readTree(displayId: Int, pkg: String, scanOtherWindows: Boolean = false, inspectVisual: Boolean = false, targetEvidence: SelfCheckTargetEvidence? = null, coordinates: Boolean = false, captureSources: Boolean = false): TreeRead {
         val vd = display ?: throw Fault("displayMissing")
         return withTreeConnection(vd.display, pkg, "treeUnavailable") { automation ->
             tracePhase("dsh.bg.treeRead") {
-                readTree(automation, displayId, pkg, scanOtherWindows = scanOtherWindows, inspectVisual = inspectVisual, targetEvidence = targetEvidence, coordinates = coordinates)
+                readTree(automation, displayId, pkg, scanOtherWindows = scanOtherWindows, inspectVisual = inspectVisual, targetEvidence = targetEvidence, coordinates = coordinates, captureSources = captureSources)
             }
         }
     }
@@ -1535,7 +1558,7 @@ class PrivilegedDisplayCore internal constructor(
         automation: UiAutomation, displayId: Int, pkg: String,
         targetId: Int = 0, scanOtherWindows: Boolean = false, inspectVisual: Boolean = false,
         targetEvidence: SelfCheckTargetEvidence? = null, coordinates: Boolean = false,
-        navigation: NavigationRead? = null,
+        navigation: NavigationRead? = null, captureSources: Boolean = false,
     ): TreeRead {
         if (navigation != null) {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
@@ -1568,7 +1591,7 @@ class PrivilegedDisplayCore internal constructor(
             for (window in windows) roots.add(window.root)
             val selected = BackgroundTree.selectApplicationWindow(roots.map { it?.packageName?.toString() }, pkg)
                 ?: throw Fault(if (roots.firstOrNull() != null) "displayTargetChanged" else "treeUnavailable")
-            val tree = TreeRead(targetId, inspectVisual, targetEvidence, coordinates)
+            val tree = TreeRead(targetId, inspectVisual, targetEvidence, coordinates, captureSources)
             if (targetEvidence != null) tree.targetWindowId = windows[selected.index].id
             if (displayWindows.size == 1 && windows.size == 1) {
                 val window = windows[selected.index]
@@ -1670,7 +1693,7 @@ class PrivilegedDisplayCore internal constructor(
             val emit = actionable || (text.isNotEmpty() && node.isVisibleToUser)
             if (emit && node.isVisibleToUser) {
                 val rect = Rect().also { node.getBoundsInScreen(it) }
-                tree.elements.add(toElement(node, text, rect, indent))
+                tree.elements.add(toElement(node, text, rect, indent, tree.captureSources))
                 if (coordinateIndex >= 0) tree.coordinateElementIds[coordinateIndex] = tree.elements.size
                 // Retain the exact node assigned this screen id, not whichever editor has focus.
                 if (tree.elements.size == tree.targetId) tree.target = AccessibilityNodeInfo.obtain(node)
@@ -1684,7 +1707,7 @@ class PrivilegedDisplayCore internal constructor(
         }
     }
 
-    private fun toElement(node: AccessibilityNodeInfo, text: String, rect: Rect, indent: Int): BgNode {
+    private fun toElement(node: AccessibilityNodeInfo, text: String, rect: Rect, indent: Int, captureSources: Boolean = false): BgNode {
         val cls = node.className?.toString().orEmpty()
         val password = node.isPassword || secretInput(node)
         val hint = node.hintText?.toString().orEmpty()
@@ -1719,7 +1742,9 @@ class PrivilegedDisplayCore internal constructor(
         if (BackgroundLocalDismiss.descriptionSafe(description)) flags = flags or Proto.FLAG_DISMISS_DESCRIPTION_SAFE
         val inputLabel = if (node.isEditable) BackgroundTree.inputLabel(description, hint,
             node.text?.toString(), node.isShowingHintText, viewId) else null
-        return BgNode(role, label, states, flags, indent, rect, node.packageName?.toString(), viewId, inputLabel)
+        val labelSource = text.takeIf { captureSources && !password && !secret &&
+            label.endsWith("…") && it.length > ScreenFormat.LABEL_CAP }
+        return BgNode(role, label, states, flags, indent, rect, node.packageName?.toString(), viewId, inputLabel, labelSource)
     }
 
     private fun role(node: AccessibilityNodeInfo, cls: String): String = when {
@@ -1786,7 +1811,7 @@ class PrivilegedDisplayCore internal constructor(
         if (index < 1) throw Fault("invalidArguments")
         var captured: TreeRead? = null
         val e = if (target == null) {
-            val tree = readTree(displayId(), pkg).also { if (onRead != null) captured = it }
+            val tree = readTree(displayId(), pkg, captureSources = onRead != null).also { if (onRead != null) captured = it }
             val fresh = tree.elements.getOrNull(index - 1) ?: throw Fault("elementMissing")
             if (request.containsKey(Proto.LOCAL_DISMISS) &&
                 !BackgroundLocalDismiss.freshTargetSafe(tree.complete, fresh.flags, fresh.states,
@@ -2045,7 +2070,7 @@ class PrivilegedDisplayCore internal constructor(
         val vd = display ?: throw Fault("displayMissing")
         withTreeConnection(vd.display, pkg, "textConnectionUnavailable") { automation ->
             var captured: TreeRead? = null
-            val node = readTree(automation, vd.display.displayId, pkg, index).also { if (onRead != null) captured = it }
+            val node = readTree(automation, vd.display.displayId, pkg, index, captureSources = onRead != null).also { if (onRead != null) captured = it }
                 .target ?: throw Fault("elementMissing")
             try {
                 if (!node.refresh()) throw Fault("textTargetChanged")
@@ -2234,6 +2259,7 @@ class BgNode(
     val packageName: String?,
     val viewId: String? = null,
     val inputLabel: String? = null,
+    internal val labelSource: String? = null,
 ) {
     var region: Int = 1
 }

@@ -42,7 +42,7 @@ class PhoneOperatorToolOutput {
   String? get screenNotice => screenBodyOffset == null ? null : text.substring(0, screenBodyOffset).trimRight();
 }
 
-/// The callback executes one existing native tool under the enclosing task's owner.
+/// The callback executes one native operation under the enclosing task's owner.
 class PhoneOperatorLegacy {
   PhoneOperatorLegacy({
     required this.call,
@@ -147,16 +147,24 @@ class PhoneOperatorLegacy {
     if (task.isCancelled) return PhoneOperatorStepResult(PhoneOperatorOutcome.stopped, before);
     // l10n:keep-begin native open result
     try {
-      final output = await call('open', {'app': package, if (background) 'background': true});
+      final output = await call('openPackage', {'app': package, if (background) 'background': true});
       final notice = output.directNotice;
       if (notice.isNotEmpty) {
         final prefix = '$notice\n\n';
         final body = output.text.startsWith(prefix) ? output.text.substring(prefix.length) : '';
         final frame = _Frame.parse(body, fromRead: true);
+        final sameRoute = frame != null && frame.id.startsWith('b') == background;
         return PhoneOperatorStepResult(
           PhoneOperatorOutcome.stopped,
-          frame != null && frame.id.startsWith('b') == background ? frame : before,
+          sameRoute ? frame : before,
           detail: notice,
+          actionConfirmed:
+              !output.isError &&
+              !output.readRestricted &&
+              output.openedPackage == package &&
+              !_protectedScreen(body) &&
+              sameRoute &&
+              (frame.elements.isEmpty || !frame.partial),
         );
       }
       // A completed native OPEN may reach Dart after cancellation. Record its own attested
